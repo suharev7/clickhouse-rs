@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::{
     binary::Encoder,
     errors::{Error, FromSqlError, Result},
-    types::{SqlType, Value, ValueRef},
+    types::{column::list::List, SqlType, Value, ValueRef},
 };
 
 pub(crate) type ArcColumnData = Arc<dyn ColumnData + Send + Sync>;
@@ -46,6 +46,32 @@ pub trait ColumnData {
     fn get_timezone(&self) -> Option<Tz>;
 
     fn get_low_cardinality_accessor(&self) -> Option<&dyn LowCardinalityAccessor> {
+        None
+    }
+
+    /// The null map (1 for NULL) and the inner column of a nullable column.
+    fn nullable_parts(&self) -> Option<(&[u8], &ArcColumnData)> {
+        None
+    }
+
+    /// The offsets (where each row ends) and the elements of an array column.
+    fn array_parts(&self) -> Option<(&List<u64>, &ArcColumnData)> {
+        None
+    }
+
+    /// The offsets, the keys and the values of a map column.
+    fn map_parts(&self) -> Option<(&List<u64>, &ArcColumnData, &ArcColumnData)> {
+        None
+    }
+
+    /// The values of a SimpleAggregateFunction column.
+    fn simple_aggregate_inner(&self) -> Option<&ArcColumnData> {
+        None
+    }
+
+    /// The discriminators, the row of each row in its alternative and the
+    /// alternatives of a Variant column.
+    fn variant_parts(&self) -> Option<(&[u8], &[usize], &[ArcColumnData])> {
         None
     }
 }

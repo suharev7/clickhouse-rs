@@ -61,7 +61,37 @@ where
     }
 }
 
-fn decompress_buffer<R>(reader: &mut R, mut buffer: Vec<u8>) -> Result<Vec<u8>>
+/// The checksum and header that start a frame: 16 bytes of CityHash128, the
+/// method, and the compressed (header included) and decompressed sizes.
+pub(crate) const FRAME_HEAD_SIZE: usize = 16 + 9;
+
+/// The length of the frame that `head` starts, checksum and header
+/// included, once its header passes the checks `decompress_buffer` makes.
+pub(crate) fn frame_len(head: &[u8; FRAME_HEAD_SIZE]) -> Result<usize> {
+    let compressed = u32::from_le_bytes(head[17..21].try_into().unwrap());
+    check_header(head[16], compressed)?;
+    Ok(16 + compressed as usize)
+}
+
+/// A frame of LZ4 (`0x82`) that holds at least its 9-byte header and at most
+/// `DBMS_MAX_COMPRESSED_SIZE`.
+fn check_header(method: u8, compressed: u32) -> Result<()> {
+    if method != 0x82 {
+        let message: String = format!("unsupported compression method {method}");
+        return Err(raise_error(message));
+    }
+    if compressed > DBMS_MAX_COMPRESSED_SIZE {
+        return Err(raise_error("compressed data too big".to_string()));
+    }
+    if compressed < 9 {
+        return Err(raise_error(format!(
+            "compressed frame of {compressed} bytes is smaller than its header"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn decompress_buffer<R>(reader: &mut R, mut buffer: Vec<u8>) -> Result<Vec<u8>>
 where
     R: ReadEx,
 {
@@ -71,17 +101,9 @@ where
     };
 
     let method: u8 = reader.read_scalar()?;
-    if method != 0x82 {
-        let message: String = format!("unsupported compression method {method}");
-        return Err(raise_error(message));
-    }
-
     let compressed: u32 = reader.read_scalar()?;
     let original: u32 = reader.read_scalar()?;
-
-    if compressed > DBMS_MAX_COMPRESSED_SIZE {
-        return Err(raise_error("compressed data too big".to_string()));
-    }
+    check_header(method, compressed)?;
 
     buffer.resize(compressed as usize, 0_u8);
     {

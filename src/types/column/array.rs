@@ -43,6 +43,10 @@ impl ArrayColumnData {
 }
 
 impl ColumnData for ArrayColumnData {
+    fn array_parts(&self) -> Option<(&List<u64>, &ArcColumnData)> {
+        Some((&self.offsets, &self.inner))
+    }
+
     fn sql_type(&self) -> SqlType {
         let inner_type = self.inner.sql_type();
         SqlType::Array(inner_type.into())
@@ -153,10 +157,20 @@ mod test {
         );
 
         let mut encoder = Encoder::new();
-        block.write(&mut encoder, false);
+        block.write(
+            &mut encoder,
+            false,
+            crate::client_info::CLICK_HOUSE_REVISION,
+        );
 
         let mut reader = Cursor::new(encoder.get_buffer_ref());
-        let rblock = Block::load(&mut reader, *DEFAULT_TZ, false).unwrap();
+        let rblock = Block::load(
+            &mut reader,
+            *DEFAULT_TZ,
+            false,
+            crate::client_info::CLICK_HOUSE_REVISION,
+        )
+        .unwrap();
 
         assert_eq!(block, rblock);
     }

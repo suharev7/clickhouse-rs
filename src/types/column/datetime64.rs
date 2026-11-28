@@ -10,6 +10,7 @@ use crate::{
             column_data::{BoxColumnData, ColumnData},
             date::DateTimeInternals,
             list::List,
+            numeric::save_data,
         },
         DateTimeType, SqlType, Value, ValueRef,
     },
@@ -56,8 +57,8 @@ impl ColumnData for DateTime64ColumnData {
         SqlType::DateTime(DateTimeType::DateTime64(precision, tz))
     }
 
-    fn save(&self, _encoder: &mut Encoder, _start: usize, _end: usize) {
-        unimplemented!()
+    fn save(&self, encoder: &mut Encoder, start: usize, end: usize) {
+        save_data::<i64>(self.data.as_ref(), encoder, start, end);
     }
 
     fn len(&self) -> usize {
@@ -129,39 +130,47 @@ pub(crate) fn to_datetime(value: i64, precision: u32, tz: Tz) -> DateTime<Tz> {
 
 #[inline(always)]
 pub(crate) fn to_datetime_opt(value: i64, precision: u32, tz: Tz) -> LocalResult<DateTime<Tz>> {
-    let base10: i64 = 10;
+    match seconds_and_nanos(value, precision) {
+        Some((sec, nsec)) => tz.timestamp_opt(sec, nsec),
+        None => LocalResult::None,
+    }
+}
 
-    let nano = if precision < 19 {
-        value * base10.pow(9 - precision)
-    } else {
-        0_i64
-    };
-
-    let sec = nano / 1_000_000_000;
-    let nsec = nano - sec * 1_000_000_000;
-
-    tz.timestamp_opt(sec, nsec as u32)
+/// The seconds and nanoseconds of `value` ticks at `precision` fraction
+/// digits: the nanoseconds always count forward from the second before, so
+/// -1 ms is -1 s and 999 ms. `None` when they do not fit.
+fn seconds_and_nanos(value: i64, precision: u32) -> Option<(i64, u32)> {
+    let factor = 10_i64.checked_pow(precision)?;
+    if precision > 9 {
+        return None;
+    }
+    let sec = value.div_euclid(factor);
+    let fraction = value.rem_euclid(factor) * 10_i64.pow(9 - precision);
+    Some((sec, fraction as u32))
 }
 
 #[inline(always)]
 pub(crate) fn to_native_datetime_opt(value: i64, precision: u32) -> Option<NaiveDateTime> {
-    let base10: i64 = 10;
-
-    let nano = if precision < 19 {
-        value * base10.pow(9 - precision)
-    } else {
-        0_i64
-    };
-
-    let sec = nano / 1_000_000_000;
-    let nsec = nano - sec * 1_000_000_000;
-
-    NaiveDateTime::from_timestamp_opt(sec, nsec as u32)
+    let (sec, nsec) = seconds_and_nanos(value, precision)?;
+    NaiveDateTime::from_timestamp_opt(sec, nsec)
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_times_before_the_epoch() {
+        // -1 ms is a millisecond before the epoch, not an invalid time.
+        let time = to_datetime(-1, 3, Tz::UTC);
+        assert_eq!(time.timestamp_millis(), -1);
+        let time = to_datetime(-1_500_000, 6, Tz::UTC);
+        assert_eq!(time.timestamp_micros(), -1_500_000);
+        assert_eq!(seconds_and_nanos(-1, 9), Some((-1, 999_999_999)));
+        assert_eq!(seconds_and_nanos(1, 10), None);
+        let naive = to_native_datetime_opt(-1, 3).unwrap();
+        assert_eq!(naive.and_utc().timestamp_millis(), -1);
+    }
 
     #[test]
     fn test_to_datetime() {

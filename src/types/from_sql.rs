@@ -204,13 +204,14 @@ macro_rules! from_sql_vec_impl {
     };
 }
 
+// The elements of an array of LowCardinality(T) are read as values of T.
 from_sql_vec_impl! {
-    &'a str: SqlType::String => |r| r.as_str(),
-    String: SqlType::String => |r| r.as_string(),
-    &'a [u8]: SqlType::String => |r| r.as_bytes(),
-    Vec<u8>: SqlType::String => |r| r.as_bytes().map(<[u8]>::to_vec),
-    NaiveDate: SqlType::Date => |r| Ok(r.into()),
-    DateTime<Tz>: SqlType::DateTime(_) => |r| Ok(r.into()),
+    &'a str: SqlType::String | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| r.as_str(),
+    String: SqlType::String | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| r.as_string(),
+    &'a [u8]: SqlType::String | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| r.as_bytes(),
+    Vec<u8>: SqlType::String | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| r.as_bytes().map(<[u8]>::to_vec),
+    NaiveDate: SqlType::Date | SqlType::LowCardinality(SqlType::Date) => |r| Ok(r.into()),
+    DateTime<Tz>: SqlType::DateTime(_) | SqlType::LowCardinality(SqlType::DateTime(_)) => |r| Ok(r.into()),
     Enum8: SqlType::Enum8(_) => |r| Ok(r.into()),
     Enum16: SqlType::Enum16(_) => |r| Ok(r.into())
 }
@@ -218,7 +219,7 @@ from_sql_vec_impl! {
 impl<'a> FromSql<'a> for Vec<u8> {
     fn from_sql(value: ValueRef<'a>) -> FromSqlResult<Self> {
         match value {
-            ValueRef::Array(SqlType::UInt8, vs) => {
+            ValueRef::Array(SqlType::UInt8 | SqlType::LowCardinality(SqlType::UInt8), vs) => {
                 let mut result = Vec::with_capacity(vs.len());
                 for r in vs.iter() {
                     result.push(r.clone().into());
@@ -236,7 +237,7 @@ macro_rules! from_sql_vec_impl {
             impl<'a> FromSql<'a> for Vec<$t> {
                 fn from_sql(value: ValueRef<'a>) -> Result<Self> {
                     match value {
-                        ValueRef::Array(SqlType::$k, vs) => {
+                        ValueRef::Array(SqlType::$k | SqlType::LowCardinality(SqlType::$k), vs) => {
                             let mut result = Vec::with_capacity(vs.len());
                             for v in vs.iter() {
                                 let val: $t = v.clone().into();

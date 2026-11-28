@@ -120,6 +120,7 @@ use futures_util::{
 use log::{info, warn};
 
 use crate::{
+    binary::protocol,
     connecting_stream::ConnectingStream,
     errors::{DriverError, Error, Result},
     io::ClickhouseTransport,
@@ -327,8 +328,24 @@ impl ClientHandle {
             }
         }
 
-        self.inner = h;
-        self.context.server_info = info.unwrap();
+        let server_info = info.unwrap();
+        // This client frames packets the old way only.
+        if server_info.chunked_send == "chunked" || server_info.chunked_recv == "chunked" {
+            return Err(Error::Other(
+                "the server requires chunked packets (proto_caps), which this client \
+                 does not speak"
+                    .into(),
+            ));
+        }
+        // A server that knows the addendum waits for it before anything else.
+        let revision = client_info::negotiated(server_info.revision);
+        self.inner = match h {
+            Some(inner) if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_ADDENDUM => {
+                Some(inner.send_only(Cmd::Addendum(revision)).await?)
+            }
+            h => h,
+        };
+        self.context.server_info = server_info;
         Ok(())
     }
 

@@ -53,6 +53,8 @@ pub enum ValueRef<'a> {
         &'static SqlType,
         Arc<HashMap<ValueRef<'a>, ValueRef<'a>>>,
     ),
+    /// The values of a tuple's elements.
+    Tuple(Arc<Vec<ValueRef<'a>>>),
 }
 
 impl<'a> Hash for ValueRef<'a> {
@@ -69,6 +71,7 @@ impl<'a> Hash for ValueRef<'a> {
             Self::UInt32(i) => i.hash(state),
             Self::UInt64(i) => i.hash(state),
             Self::UInt128(i) => i.hash(state),
+            Self::Tuple(values) => values.hash(state),
             _ => unimplemented!(),
         }
     }
@@ -112,6 +115,7 @@ impl<'a> PartialEq for ValueRef<'a> {
 
                 this_time == that_time
             }
+            (ValueRef::Tuple(a), ValueRef::Tuple(b)) => a == b,
             (ValueRef::Map(a1, a2, map1), ValueRef::Map(b1, b2, map2)) => {
                 if map1.len() != map2.len() || a1 != b1 || a2 != b2 {
                     return false;
@@ -198,6 +202,10 @@ impl<'a> fmt::Display for ValueRef<'a> {
                 let cells: Vec<String> = vs.iter().map(|v| format!("{}-{}", v.0, v.1)).collect();
                 write!(f, "[{}]", cells.join(", "))
             }
+            ValueRef::Tuple(values) => {
+                let cells: Vec<String> = values.iter().map(|v| format!("{v}")).collect();
+                write!(f, "({})", cells.join(", "))
+            }
         }
     }
 }
@@ -237,6 +245,12 @@ impl<'a> From<ValueRef<'a>> for SqlType {
                 SqlType::DateTime(DateTimeType::DateTime64(*precision, *tz))
             }
             ValueRef::Map(k, v, _) => SqlType::Map(k, v),
+            ValueRef::Tuple(values) => SqlType::Tuple(
+                values
+                    .iter()
+                    .map(|value| (None, SqlType::from(value.clone()).into()))
+                    .collect(),
+            ),
         }
     }
 }
@@ -319,6 +333,9 @@ impl<'a> From<ValueRef<'a>> for Value {
                     value_list.insert(key, value);
                 }
                 Value::Map(k, v, Arc::new(value_list))
+            }
+            ValueRef::Tuple(values) => {
+                Value::Tuple(Arc::new(values.iter().cloned().map(Value::from).collect()))
             }
         }
     }
@@ -417,6 +434,9 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
                     ref_map.insert(key_ref, value_ref);
                 }
                 ValueRef::Map(k, v, Arc::new(ref_map))
+            }
+            Value::Tuple(values) => {
+                ValueRef::Tuple(Arc::new(values.iter().map(ValueRef::from).collect()))
             }
         }
     }

@@ -56,6 +56,8 @@ pub enum Value {
         &'static SqlType,
         Arc<HashMap<Value, Value>>,
     ),
+    /// The values of a tuple's elements.
+    Tuple(Arc<Vec<Value>>),
 }
 
 impl Hash for Value {
@@ -75,6 +77,7 @@ impl Hash for Value {
             Self::Date(d) => d.hash(state),
             Self::DateTime(t, _) => t.hash(state),
             Self::DateTime64(t, (prec_a, _)) => (*t, *prec_a).hash(state),
+            Self::Tuple(values) => values.hash(state),
             _ => unimplemented!(),
         }
     }
@@ -116,6 +119,7 @@ impl PartialEq for Value {
                 *values_a == *values_b && *val_a == *val_b
             }
             (Value::Ipv4(a), Value::Ipv4(b)) => *a == *b,
+            (Value::Tuple(a), Value::Tuple(b)) => a == b,
             (Value::Ipv6(a), Value::Ipv6(b)) => *a == *b,
             (Value::Uuid(a), Value::Uuid(b)) => *a == *b,
             (Value::DateTime64(a, (prec_a, tz_a)), Value::DateTime64(b, (prec_b, tz_b))) => {
@@ -187,6 +191,12 @@ impl Value {
             SqlType::Enum8(values) => Value::Enum8(values, Enum8(0)),
             SqlType::Enum16(values) => Value::Enum16(values, Enum16(0)),
             SqlType::Map(k, v) => Value::Map(k, v, Arc::new(HashMap::default())),
+            SqlType::Tuple(elements) => Value::Tuple(Arc::new(
+                elements
+                    .into_iter()
+                    .map(|(_, element)| Value::default(element.clone()))
+                    .collect(),
+            )),
         }
     }
 }
@@ -272,6 +282,10 @@ impl fmt::Display for Value {
                     .collect();
                 write!(f, "[{}]", cells.join(", "))
             }
+            Value::Tuple(values) => {
+                let cells: Vec<String> = values.iter().map(|v| format!("{v}")).collect();
+                write!(f, "({})", cells.join(", "))
+            }
         }
     }
 }
@@ -315,6 +329,12 @@ impl From<Value> for SqlType {
                 SqlType::DateTime(DateTimeType::DateTime64(precision, tz))
             }
             Value::Map(k, v, _) => SqlType::Map(k, v),
+            Value::Tuple(values) => SqlType::Tuple(
+                values
+                    .iter()
+                    .map(|value| (None, SqlType::from(value.clone()).into()))
+                    .collect(),
+            ),
         }
     }
 }

@@ -177,10 +177,10 @@ where
         let fake_keys: Vec<String> = Vec::with_capacity(source.len());
         let fake_values: Vec<V> = Vec::with_capacity(source.len());
 
-        let keys = Vec::column_from::<ArcColumnWrapper>(fake_keys);
+        let keys = ColumnFrom::column_from::<ArcColumnWrapper>(fake_keys);
         let key_type = keys.sql_type();
 
-        let values = Vec::column_from::<ArcColumnWrapper>(fake_values);
+        let values = ColumnFrom::column_from::<ArcColumnWrapper>(fake_values);
         let value_type = values.sql_type();
 
         let mut data = MapColumnData {
@@ -225,10 +225,10 @@ where
         let fake_keys: Vec<K> = Vec::with_capacity(source.len());
         let fake_values: Vec<V> = Vec::with_capacity(source.len());
 
-        let keys = Vec::column_from::<ArcColumnWrapper>(fake_keys);
+        let keys = ColumnFrom::column_from::<ArcColumnWrapper>(fake_keys);
         let key_type = keys.sql_type();
 
-        let values = Vec::column_from::<ArcColumnWrapper>(fake_values);
+        let values = ColumnFrom::column_from::<ArcColumnWrapper>(fake_values);
         let value_type = values.sql_type();
 
         let mut data = MapColumnData {

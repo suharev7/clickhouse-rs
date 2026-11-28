@@ -52,6 +52,7 @@ mod numeric;
 mod simple_agg_func;
 mod string;
 mod string_pool;
+pub(crate) mod tuple;
 mod util;
 
 /// Represents Clickhouse Column
@@ -439,6 +440,36 @@ impl<K: ColumnType> Column<K> {
                     data: Arc::new(SimpleAggregateFunctionColumnData {
                         inner: inner_column.data,
                         func,
+                    }),
+                    _marker: marker::PhantomData,
+                })
+            }
+            (SqlType::Tuple(dst_elements), SqlType::Tuple(src_elements))
+                if dst_elements.len() == src_elements.len() =>
+            {
+                // Each element is cast on its own, so that a named tuple takes an
+                // unnamed one and an element meets the same rules as a column.
+                let name = self.name().to_owned();
+                let Some(elements) = self.data.tuple_elements() else {
+                    return Err(Error::FromSql(FromSqlError::InvalidType {
+                        src: src_type.to_string(),
+                        dst: dst_type.to_string(),
+                    }));
+                };
+                let mut columns = Vec::with_capacity(elements.len());
+                for (element, (_, dst)) in elements.iter().zip(&dst_elements) {
+                    let column: Column<K> = Column {
+                        name: name.clone(),
+                        data: element.clone(),
+                        _marker: marker::PhantomData,
+                    };
+                    columns.push(column.cast_to((*dst).clone())?.data);
+                }
+                Ok(Column {
+                    name,
+                    data: Arc::new(tuple::TupleColumnData {
+                        elements: columns,
+                        names: dst_elements.into_iter().map(|(name, _)| name).collect(),
                     }),
                     _marker: marker::PhantomData,
                 })

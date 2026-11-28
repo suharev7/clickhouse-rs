@@ -90,7 +90,7 @@ impl ColumnFrom for Vec<NaiveDate> {
 impl ColumnFrom for Vec<Vec<NaiveDate>> {
     fn column_from<W: ColumnWrapper>(source: Self) -> W::Wrapper {
         let fake: Vec<NaiveDate> = Vec::with_capacity(source.len());
-        let inner = Vec::column_from::<ArcColumnWrapper>(fake);
+        let inner = ColumnFrom::column_from::<ArcColumnWrapper>(fake);
         let sql_type = inner.sql_type();
 
         let mut data = ArrayColumnData {
@@ -115,7 +115,7 @@ impl ColumnFrom for Vec<Vec<NaiveDate>> {
 impl ColumnFrom for Vec<Vec<DateTime<Tz>>> {
     fn column_from<W: ColumnWrapper>(source: Self) -> W::Wrapper {
         let fake: Vec<DateTime<Tz>> = Vec::with_capacity(source.len());
-        let inner = Vec::column_from::<ArcColumnWrapper>(fake);
+        let inner = ColumnFrom::column_from::<ArcColumnWrapper>(fake);
         let sql_type = inner.sql_type();
 
         let mut data = ArrayColumnData {
@@ -139,7 +139,7 @@ impl ColumnFrom for Vec<Vec<DateTime<Tz>>> {
 impl ColumnFrom for Vec<Option<NaiveDate>> {
     fn column_from<W: ColumnWrapper>(source: Self) -> <W as ColumnWrapper>::Wrapper {
         let fake: Vec<NaiveDate> = Vec::with_capacity(source.len());
-        let inner = Vec::column_from::<ArcColumnWrapper>(fake);
+        let inner = ColumnFrom::column_from::<ArcColumnWrapper>(fake);
 
         let mut data = NullableColumnData {
             inner,
@@ -280,10 +280,10 @@ mod test {
 
     #[test]
     fn test_create_date() {
-        let column =
-            Vec::column_from::<ArcColumnWrapper>(vec![
-                NaiveDate::from_ymd_opt(2016, 10, 22).unwrap()
-            ]);
+        let column = ColumnFrom::column_from::<ArcColumnWrapper>(vec![NaiveDate::from_ymd_opt(
+            2016, 10, 22,
+        )
+        .unwrap()]);
         assert_eq!("2016-10-22", format!("{:#}", column.at(0)));
         assert_eq!(SqlType::Date, column.sql_type());
     }
@@ -291,7 +291,7 @@ mod test {
     #[test]
     fn test_create_date_time() {
         let tz = *DEFAULT_TZ;
-        let column = Vec::column_from::<ArcColumnWrapper>(vec![tz
+        let column = ColumnFrom::column_from::<ArcColumnWrapper>(vec![tz
             .with_ymd_and_hms(2016, 10, 22, 12, 0, 0)
             .unwrap()]);
         assert_eq!(format!("{}", column.at(0)), "2016-10-22 12:00:00");

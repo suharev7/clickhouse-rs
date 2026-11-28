@@ -33,6 +33,9 @@ pub(crate) struct TransportInfo {
     pub(crate) compress: bool,
 }
 
+/// The most the input buffer of a connection in the pool keeps.
+const RETAINED_INPUT: usize = 4 << 20;
+
 /// Line transport
 #[pin_project(project = ClickhouseTransportProj)]
 pub(crate) struct ClickhouseTransport {
@@ -101,6 +104,15 @@ impl ClickhouseTransport {
 
     pub(crate) fn set_inside(&self, value: bool) {
         self.status.inside.store(value, Ordering::Release);
+    }
+
+    /// Lets the read buffers that large replies grew go, for a connection
+    /// that waits in the pool.
+    pub(crate) fn release_buffers(&mut self) {
+        self.pending.release();
+        if self.rd.is_empty() && self.rd.capacity() > RETAINED_INPUT {
+            self.rd = Vec::new();
+        }
     }
 
     pub(crate) async fn clear(self) -> Result<Self> {

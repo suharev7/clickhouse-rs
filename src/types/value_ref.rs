@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     errors::{Error, FromSqlError, Result},
     types::{
-        column::datetime64::to_datetime,
+        column::{datetime64::to_datetime, time::format_time},
         decimal::Decimal,
         value::{decode_ipv4, decode_ipv6, AppDate, AppDateTime},
         DateTimeType, Enum16, Enum8, SqlType, Value,
@@ -38,6 +38,10 @@ pub enum ValueRef<'a> {
     Float32(f32),
     Float64(f64),
     Date(u16),
+    /// Seconds, negative and past 24 hours too.
+    Time(i32),
+    /// Ticks and their number of fraction digits.
+    Time64(i64, u32),
     DateTime(u32, Tz),
     DateTime64(i64, &'a (u32, Tz)),
     Nullable(Either<&'static SqlType, Box<ValueRef<'a>>>),
@@ -93,6 +97,8 @@ impl<'a> PartialEq for ValueRef<'a> {
             (ValueRef::Float32(a), ValueRef::Float32(b)) => *a == *b,
             (ValueRef::Float64(a), ValueRef::Float64(b)) => *a == *b,
             (ValueRef::Date(a), ValueRef::Date(b)) => *a == *b,
+            (ValueRef::Time(a), ValueRef::Time(b)) => a == b,
+            (ValueRef::Time64(a, pa), ValueRef::Time64(b, pb)) => a == b && pa == pb,
             (ValueRef::DateTime(a, tz_a), ValueRef::DateTime(b, tz_b)) => {
                 let time_a = tz_a.timestamp_opt(i64::from(*a), 0);
                 let time_b = tz_b.timestamp_opt(i64::from(*b), 0);
@@ -155,6 +161,8 @@ impl<'a> fmt::Display for ValueRef<'a> {
                     .unwrap();
                 fmt::Display::fmt(&date.format("%Y-%m-%d"), f)
             }
+            ValueRef::Time(v) => f.write_str(&format_time(i64::from(*v), 0)),
+            ValueRef::Time64(v, precision) => f.write_str(&format_time(*v, *precision)),
             ValueRef::DateTime(u, tz) if f.alternate() => {
                 let time = tz.timestamp_opt(i64::from(*u), 0).unwrap();
                 write!(f, "{}", time.to_rfc2822())
@@ -220,6 +228,8 @@ impl<'a> From<ValueRef<'a>> for SqlType {
             ValueRef::Float32(_) => SqlType::Float32,
             ValueRef::Float64(_) => SqlType::Float64,
             ValueRef::Date(_) => SqlType::Date,
+            ValueRef::Time(_) => SqlType::Time,
+            ValueRef::Time64(_, precision) => SqlType::Time64(precision),
             ValueRef::DateTime(_, _) => SqlType::DateTime(DateTimeType::DateTime32),
             ValueRef::Nullable(u) => match u {
                 Either::Left(sql_type) => SqlType::Nullable(sql_type),
@@ -288,6 +298,8 @@ impl<'a> From<ValueRef<'a>> for Value {
             ValueRef::Float32(v) => Value::Float32(v),
             ValueRef::Float64(v) => Value::Float64(v),
             ValueRef::Date(v) => Value::Date(v),
+            ValueRef::Time(v) => Value::Time(v),
+            ValueRef::Time64(v, precision) => Value::Time64(v, precision),
             ValueRef::DateTime(v, tz) => Value::DateTime(v, tz),
             ValueRef::Nullable(u) => match u {
                 Either::Left(sql_type) => Value::Nullable(Either::Left((sql_type.clone()).into())),
@@ -385,6 +397,8 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
             Value::Float32(v) => ValueRef::Float32(*v),
             Value::Float64(v) => ValueRef::Float64(*v),
             Value::Date(v) => ValueRef::Date(*v),
+            Value::Time(v) => ValueRef::Time(*v),
+            Value::Time64(v, precision) => ValueRef::Time64(*v, *precision),
             Value::DateTime(v, tz) => ValueRef::DateTime(*v, *tz),
             Value::DateTime64(v, params) => ValueRef::DateTime64(*v, params),
             Value::Nullable(u) => match u {

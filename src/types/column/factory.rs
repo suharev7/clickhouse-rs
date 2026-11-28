@@ -29,6 +29,7 @@ use crate::{
             numeric::VectorColumnData,
             simple_agg_func::SimpleAggregateFunctionColumnData,
             string::StringColumnData,
+            time::{self, TimeColumnData},
             ArcColumnWrapper, BoxColumnWrapper, ColumnWrapper,
         },
         decimal::NoBits,
@@ -77,11 +78,14 @@ impl dyn ColumnData {
             "Float64" | "Double" => W::wrap(VectorColumnData::<f64>::load(reader, size)?),
             "String" | "Char" | "Varchar" | "Text" | "TinyText" | "MediumText" | "LongText" | "Blob" | "TinyBlob" | "MediumBlob" | "LongBlob" => W::wrap(StringColumnData::load(reader, size)?),
             "Date" => W::wrap(DateColumnData::<u16>::load(reader, size, tz)?),
+            "Time" => W::wrap(TimeColumnData::load(reader, None, size)?),
             "IPv4" => W::wrap(IpColumnData::<Ipv4>::load(reader, size)?),
             "IPv6" => W::wrap(IpColumnData::<Ipv6>::load(reader, size)?),
             "UUID" => W::wrap(IpColumnData::<Uuid>::load(reader, size)?),
             _ => {
-                if let Some(inner_type) = parse_nullable_type(type_name) {
+                if let Some(precision) = parse_time64(type_name) {
+                    W::wrap(TimeColumnData::load(reader, Some(precision), size)?)
+                } else if let Some(inner_type) = parse_nullable_type(type_name) {
                     W::wrap(NullableColumnData::load(reader, inner_type, size, tz)?)
                 } else if let Some(str_len) = parse_fixed_string(type_name) {
                     W::wrap(FixedStringColumnData::load(reader, size, str_len)?)
@@ -144,6 +148,10 @@ impl dyn ColumnData {
             SqlType::Uuid => W::wrap(IpColumnData::<Uuid>::with_capacity(capacity)),
 
             SqlType::Date => W::wrap(DateColumnData::<u16>::with_capacity(capacity, timezone)),
+            SqlType::Time => W::wrap(TimeColumnData::with_capacity(None, capacity)),
+            SqlType::Time64(precision) => {
+                W::wrap(TimeColumnData::with_capacity(Some(precision), capacity))
+            }
             SqlType::DateTime(DateTimeType::DateTime64(precision, timezone)) => W::wrap(
                 DateTime64ColumnData::with_capacity(capacity, precision, timezone),
             ),
@@ -308,6 +316,17 @@ fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
     };
 
     Some((func, agg_type))
+}
+
+/// The precision of `Time64(N)`, at most 9.
+fn parse_time64(source: &str) -> Option<u32> {
+    let precision: u32 = source
+        .strip_prefix("Time64(")?
+        .strip_suffix(')')?
+        .trim()
+        .parse()
+        .ok()?;
+    (precision <= time::MAX_PRECISION).then_some(precision)
 }
 
 fn parse_decimal(source: &str) -> Option<(u8, u8, NoBits)> {

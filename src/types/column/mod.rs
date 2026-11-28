@@ -52,6 +52,7 @@ mod numeric;
 mod simple_agg_func;
 mod string;
 mod string_pool;
+pub(crate) mod time;
 mod util;
 
 /// Represents Clickhouse Column
@@ -440,6 +441,30 @@ impl<K: ColumnType> Column<K> {
                         inner: inner_column.data,
                         func,
                     }),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // Times into a nullable time column: cast, then without NULLs.
+            (
+                SqlType::Nullable(inner @ (SqlType::Time | SqlType::Time64(_))),
+                SqlType::Time | SqlType::Time64(_),
+            ) => {
+                let name = self.name().to_owned();
+                let nulls = vec![0; self.len()];
+                let inner = time::cast_times(&*self.data, inner)?;
+                Ok(Column {
+                    name,
+                    data: Arc::new(nullable::NullableColumnData { inner, nulls }),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // Times of any precision, when every value converts without a loss.
+            (SqlType::Time | SqlType::Time64(_), SqlType::Time | SqlType::Time64(_)) => {
+                let name = self.name().to_owned();
+                let data = time::cast_times(&*self.data, &dst_type)?;
+                Ok(Column {
+                    name,
+                    data,
                     _marker: marker::PhantomData,
                 })
             }

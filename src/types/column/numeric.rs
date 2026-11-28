@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use chrono_tz::Tz;
 use std::{mem, sync::Arc};
 
@@ -161,10 +162,7 @@ where
     }
 
     pub(crate) fn load<R: ReadEx>(reader: &mut R, size: usize) -> Result<VectorColumnData<T>> {
-        let mut data = List::with_capacity(size);
-        unsafe {
-            data.set_len(size);
-        }
+        let mut data = List::zeroed(size);
         reader.read_bytes(data.as_mut())?;
         Ok(Self { data })
     }
@@ -237,7 +235,9 @@ where
         pointers: &[*mut *const u8],
         level: u8,
         _props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         assert_eq!(level, 0);
         *pointers[0] = self.data.as_ptr() as *const u8;
         *(pointers[1] as *mut usize) = self.len();

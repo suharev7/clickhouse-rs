@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use std::{fmt, ptr, sync::Arc};
 
 use chrono::prelude::*;
@@ -63,10 +64,7 @@ where
         size: usize,
         tz: Tz,
     ) -> Result<DateColumnData<T>> {
-        let mut data = List::with_capacity(size);
-        unsafe {
-            data.set_len(size);
-        }
+        let mut data = List::zeroed(size);
         reader.read_bytes(data.as_mut())?;
         Ok(DateColumnData { data, tz })
     }
@@ -224,7 +222,9 @@ where
         pointers: &[*mut *const u8],
         level: u8,
         _props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         assert_eq!(level, 0);
         *pointers[0] = self.data.as_ptr() as *const u8;
         *pointers[1] = &self.tz as *const Tz as *const u8;
@@ -232,7 +232,14 @@ where
         Ok(())
     }
 
-    unsafe fn get_internals(&self, data_ptr: *mut (), _level: u8, _props: u32) -> Result<()> {
+    unsafe fn get_internals(
+        &self,
+        data_ptr: *mut (),
+        _level: u8,
+        _props: u32,
+        expected: &SqlType,
+    ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         unsafe {
             let data_ref = &mut *(data_ptr as *mut DateTimeInternals);
             data_ref.begin = self.data.as_ptr().cast();

@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use chrono::prelude::*;
 use chrono_tz::Tz;
 use std::{ptr, slice, sync::Arc};
@@ -117,7 +118,9 @@ impl ColumnData for ChronoDateTimeColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         _props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         assert_eq!(level, 0);
         *pointers[0] = self.data.as_ptr() as *const u8;
         *pointers[1] = &self.tz as *const Tz as *const u8;
@@ -158,6 +161,7 @@ pub(crate) fn get_date_slice<'a>(column: &dyn ColumnData) -> Result<&'a [DateTim
             ],
             0,
             0,
+            &SqlType::DateTime(DateTimeType::Chrono),
         )?;
         assert_ne!(data, ptr::null());
         assert_ne!(tz, ptr::null());
@@ -215,6 +219,7 @@ impl ColumnData for ChronoDateTimeAdapter {
         _pointers: &[*mut *const u8],
         _level: u8,
         _props: u32,
+        _expected: &SqlType,
     ) -> Result<()> {
         unimplemented!()
     }

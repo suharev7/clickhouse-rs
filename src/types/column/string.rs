@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use chrono_tz::Tz;
 use std::{io::Write, string::ToString, sync::Arc};
 
@@ -206,7 +207,9 @@ impl ColumnData for StringColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         _props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         assert_eq!(level, 0);
         *pointers[0] = &self.pool as *const StringPool as *const u8;
         *(pointers[1] as *mut usize) = self.len();

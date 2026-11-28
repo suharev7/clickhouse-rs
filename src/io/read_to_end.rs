@@ -8,6 +8,11 @@ use futures_util::ready;
 
 use crate::io::Stream as InnerStream;
 
+/// How many zeroed bytes the first read of a call gets, and the most one
+/// read gets: the window doubles while reads fill it.
+const FIRST_READ_STEP: usize = 8 * 1024;
+const MAX_READ_STEP: usize = 256 * 1024;
+
 struct Guard<'a> {
     buf: &'a mut Vec<u8>,
     len: usize,
@@ -15,9 +20,7 @@ struct Guard<'a> {
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        unsafe {
-            self.buf.set_len(self.len);
-        }
+        self.buf.truncate(self.len);
     }
 }
 
@@ -32,13 +35,16 @@ pub(crate) fn read_to_end(
         buf,
     };
     let ret;
+    let mut step = FIRST_READ_STEP;
     loop {
         if g.len == g.buf.len() {
-            unsafe {
-                g.buf.reserve(32);
-                let capacity = g.buf.capacity();
-                g.buf.set_len(capacity);
-            }
+            // The reader is given initialised memory: a window of zeroed bytes
+            // past the data. The guard cuts the buffer back to what was read,
+            // so a poll that finds nothing zeroes only the first window, not
+            // the whole capacity left by the largest reply so far.
+            g.buf.reserve(step);
+            g.buf.resize(g.len + step, 0);
+            step = (step * 2).min(MAX_READ_STEP);
         }
 
         match ready!(rd.as_mut().poll_read(cx, &mut g.buf[g.len..])) {

@@ -6,10 +6,15 @@ use crate::{
     types::{SqlType, Value, ValueRef},
 };
 
-use super::column_data::{ArcColumnData, BoxColumnData, ColumnData};
+use super::{
+    column_data::{expect_type, ArcColumnData, BoxColumnData, ColumnData},
+    Column, Simple,
+};
 
 pub struct ConcatColumnData {
-    data: Vec<ArcColumnData>,
+    /// The chunks, as columns that the iterators of a complex column borrow
+    /// for as long as the column lives.
+    columns: Vec<Column<Simple>>,
     index: Vec<usize>,
 }
 
@@ -18,7 +23,15 @@ impl ConcatColumnData {
         Self::check_columns(&data);
 
         let index = build_index(data.iter().map(|x| x.len()));
-        Self { data, index }
+        let columns = data
+            .into_iter()
+            .map(|data| Column {
+                name: String::new(),
+                data,
+                _marker: std::marker::PhantomData,
+            })
+            .collect();
+        Self { columns, index }
     }
 
     fn check_columns(data: &[ArcColumnData]) {
@@ -41,7 +54,7 @@ impl ConcatColumnData {
 
 impl ColumnData for ConcatColumnData {
     fn sql_type(&self) -> SqlType {
-        self.data[0].sql_type()
+        self.columns[0].data.sql_type()
     }
 
     fn save(&self, _: &mut Encoder, _: usize, _: usize) {
@@ -58,7 +71,7 @@ impl ColumnData for ConcatColumnData {
 
     fn at(&self, index: usize) -> ValueRef {
         let chunk_index = find_chunk(&self.index, index);
-        let chunk = &self.data[chunk_index];
+        let chunk = &self.columns[chunk_index].data;
         chunk.at(index - self.index[chunk_index])
     }
 
@@ -71,9 +84,11 @@ impl ColumnData for ConcatColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         _props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
         if level == 0xff {
-            *pointers[0] = &self.data as *const Vec<ArcColumnData> as *mut u8;
+            expect_type(self.sql_type(), expected)?;
+            *pointers[0] = &self.columns as *const Vec<Column<Simple>> as *const u8;
             Ok(())
         } else {
             Err(Error::FromSql(FromSqlError::UnsupportedOperation))
@@ -81,7 +96,9 @@ impl ColumnData for ConcatColumnData {
     }
 
     fn get_timezone(&self) -> Option<Tz> {
-        self.data.first().and_then(|chunk| chunk.get_timezone())
+        self.columns
+            .first()
+            .and_then(|chunk| chunk.data.get_timezone())
     }
 }
 

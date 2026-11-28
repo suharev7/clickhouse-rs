@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use chrono_tz::Tz;
 use std::{
     marker::PhantomData,
@@ -319,7 +320,9 @@ impl<V: IpVersion> ColumnData for IpColumnData<V> {
         pointers: &[*mut *const u8],
         level: u8,
         _props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         assert_eq!(level, 0);
         *pointers[0] = &self.inner as *const Vec<u8> as *const u8;
         Ok(())

@@ -17,7 +17,7 @@ clickhouse-rs = "*"
 
 ## Supported data types
 
-* Date
+* Date, Date32
 * DateTime
 * Decimal(P, S)
 * Float32, Float64

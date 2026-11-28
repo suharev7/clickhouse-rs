@@ -42,3 +42,32 @@ impl DateConverter for u32 {
         SqlType::DateTime(DateTimeType::DateTime32)
     }
 }
+
+impl DateConverter for i32 {
+    fn to_date(&self, _tz: Tz) -> ValueRef<'static> {
+        ValueRef::Date32(*self)
+    }
+
+    fn get_stamp(source: Value) -> Self {
+        match source {
+            Value::Date32(days) => days,
+            Value::Date(days) => i32::from(days),
+            other => date_days(NaiveDate::from(other)) as i32,
+        }
+    }
+
+    fn date_type() -> SqlType {
+        SqlType::Date32
+    }
+}
+
+/// The days of `date` since 1970-01-01, negative before it.
+pub(crate) fn date_days(date: NaiveDate) -> i64 {
+    const UNIX_EPOCH_DAY: i64 = 719_163;
+    i64::from(date.num_days_from_ce()) - UNIX_EPOCH_DAY
+}
+
+/// The date `days` after 1970-01-01, if chrono can hold it.
+pub(crate) fn days_to_date(days: i64) -> Option<NaiveDate> {
+    NaiveDate::from_ymd_opt(1970, 1, 1)?.checked_add_signed(chrono::Duration::try_days(days)?)
+}

@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::types::{
     column::datetime64::{to_datetime, DEFAULT_TZ},
+    date_converter::{date_days, days_to_date},
     decimal::{Decimal, NoBits},
     DateConverter, DateTimeType, Enum16, Enum8, HasSqlType, SqlType,
 };
@@ -40,6 +41,8 @@ pub enum Value {
     Float32(f32),
     Float64(f64),
     Date(u16),
+    /// Days since 1970-01-01, negative before it.
+    Date32(i32),
     DateTime(u32, Tz),
     DateTime64(i64, (u32, Tz)),
     ChronoDateTime(DateTime<Tz>),
@@ -73,6 +76,7 @@ impl Hash for Value {
             Self::UInt64(i) => i.hash(state),
             Self::UInt128(i) => i.hash(state),
             Self::Date(d) => d.hash(state),
+            Self::Date32(d) => d.hash(state),
             Self::DateTime(t, _) => t.hash(state),
             Self::DateTime64(t, (prec_a, _)) => (*t, *prec_a).hash(state),
             _ => unimplemented!(),
@@ -100,6 +104,7 @@ impl PartialEq for Value {
             (Value::Float32(a), Value::Float32(b)) => *a == *b,
             (Value::Float64(a), Value::Float64(b)) => *a == *b,
             (Value::Date(a), Value::Date(b)) => *a == *b,
+            (Value::Date32(a), Value::Date32(b)) => *a == *b,
             (Value::DateTime(a, tz_a), Value::DateTime(b, tz_b)) => {
                 let time_a = tz_a.timestamp_opt(i64::from(*a), 0).unwrap();
                 let time_b = tz_b.timestamp_opt(i64::from(*b), 0).unwrap();
@@ -168,6 +173,7 @@ impl Value {
             SqlType::Float32 => Value::Float32(0.0),
             SqlType::Float64 => Value::Float64(0.0),
             SqlType::Date => 0_u16.to_date(*DEFAULT_TZ).into(),
+            SqlType::Date32 => Value::Date32(0),
             SqlType::DateTime(DateTimeType::DateTime64(_, _)) => {
                 Value::DateTime64(0, (1, *DEFAULT_TZ))
             }
@@ -239,6 +245,11 @@ impl fmt::Display for Value {
                     .unwrap();
                 fmt::Display::fmt(&date.format("%Y-%m-%d"), f)
             }
+            Value::Date32(v) => match days_to_date(i64::from(*v)) {
+                Some(date) if f.alternate() => fmt::Display::fmt(&date, f),
+                Some(date) => fmt::Display::fmt(&date.format("%Y-%m-%d"), f),
+                None => write!(f, "Date32({v})"),
+            },
             Value::Nullable(v) => match v {
                 Either::Left(_) => write!(f, "NULL"),
                 Either::Right(data) => data.fmt(f),
@@ -294,6 +305,7 @@ impl From<Value> for SqlType {
             Value::Float32(_) => SqlType::Float32,
             Value::Float64(_) => SqlType::Float64,
             Value::Date(_) => SqlType::Date,
+            Value::Date32(_) => SqlType::Date32,
             Value::DateTime(_, _) => SqlType::DateTime(DateTimeType::DateTime32),
             Value::ChronoDateTime(_) => SqlType::DateTime(DateTimeType::DateTime32),
             Value::Nullable(d) => match d {
@@ -364,7 +376,12 @@ macro_rules! value_array_from {
 
 impl From<AppDate> for Value {
     fn from(v: AppDate) -> Value {
-        Value::Date(u16::get_days(v))
+        // A date outside the range of Date is a Date32.
+        let days = date_days(v);
+        match u16::try_from(days) {
+            Ok(days) => Value::Date(days),
+            Err(_) => Value::Date32(days as i32),
+        }
     }
 }
 
@@ -547,10 +564,10 @@ macro_rules! from_value {
 
 impl From<Value> for AppDate {
     fn from(v: Value) -> AppDate {
-        if let Value::Date(x) = v {
-            return NaiveDate::from_ymd_opt(1970, 1, 1)
-                .map(|unix_epoch| unix_epoch + Duration::days(x.into()))
-                .unwrap();
+        match v {
+            Value::Date(x) => return days_to_date(i64::from(x)).unwrap(),
+            Value::Date32(x) => return days_to_date(i64::from(x)).unwrap(),
+            _ => {}
         }
         let from = SqlType::from(v);
         panic!("Can't convert Value::{} into {}", from, "AppDate")

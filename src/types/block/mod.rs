@@ -31,7 +31,7 @@ pub(crate) use self::{chunk_iterator::ChunkIterator, row::BlockRef};
 mod block_info;
 mod builder;
 mod chunk_iterator;
-mod compressed;
+pub(crate) mod compressed;
 mod row;
 
 pub(crate) const INSERT_BLOCK_SIZE: usize = 1_048_576;
@@ -153,19 +153,20 @@ impl Block {
         }
     }
 
-    pub(crate) fn load<R>(reader: &mut R, tz: Tz, compress: bool) -> Result<Self>
+    /// Reads a block in the Native format of protocol `revision`.
+    pub(crate) fn load<R>(reader: &mut R, tz: Tz, compress: bool, revision: u64) -> Result<Self>
     where
         R: Read + ReadEx,
     {
         if compress {
             let mut cr = compressed::make(reader);
-            Self::raw_load(&mut cr, tz)
+            Self::raw_load(&mut cr, tz, revision)
         } else {
-            Self::raw_load(reader, tz)
+            Self::raw_load(reader, tz, revision)
         }
     }
 
-    fn raw_load<R>(reader: &mut R, tz: Tz) -> Result<Block<Simple>>
+    fn raw_load<R>(reader: &mut R, tz: Tz, revision: u64) -> Result<Block<Simple>>
     where
         R: ReadEx,
     {
@@ -176,7 +177,7 @@ impl Block {
         let num_rows = reader.read_uvarint()?;
 
         for _ in 0..num_columns {
-            let column = Column::read(reader, num_rows as usize, tz)?;
+            let column = Column::read(reader, num_rows as usize, tz, revision)?;
             block.append_column(column);
         }
 
@@ -326,10 +327,11 @@ impl<K: ColumnType> Block<K> {
         })
     }
 
-    pub(crate) fn write(&self, encoder: &mut Encoder, compress: bool) {
+    /// Writes the block in the Native format of protocol `revision`.
+    pub(crate) fn write(&self, encoder: &mut Encoder, compress: bool, revision: u64) {
         if compress {
             let mut tmp_encoder = Encoder::new();
-            self.write(&mut tmp_encoder, false);
+            self.write(&mut tmp_encoder, false, revision);
             let tmp = tmp_encoder.get_buffer();
 
             let mut buf = Vec::new();
@@ -363,15 +365,15 @@ impl<K: ColumnType> Block<K> {
             encoder.uvarint(self.row_count() as u64);
 
             for column in &self.columns {
-                column.write(encoder);
+                column.write(encoder, revision);
             }
         }
     }
 
-    pub(crate) fn send_data(&self, encoder: &mut Encoder, compress: bool) {
+    pub(crate) fn send_data(&self, encoder: &mut Encoder, compress: bool, revision: u64) {
         encoder.uvarint(protocol::CLIENT_DATA);
         encoder.string(""); // temporary table
-        self.write(encoder, compress);
+        self.write(encoder, compress, revision);
     }
 
     pub(crate) fn chunks(self, n: usize) -> ChunkIterator<K> {
@@ -451,7 +453,7 @@ mod test {
     fn test_write_default() {
         let expected = [1_u8, 0, 2, 255, 255, 255, 255, 0, 0, 0];
         let mut encoder = Encoder::new();
-        Block::<Simple>::default().write(&mut encoder, false);
+        Block::<Simple>::default().write(&mut encoder, false, 54429);
         assert_eq!(encoder.get_buffer_ref(), &expected)
     }
 
@@ -466,7 +468,8 @@ mod test {
         let block = Block::<Simple>::new().column("s", vec!["abc"]);
 
         let mut encoder = Encoder::new();
-        block.write(&mut encoder, true);
+        // The bytes of revision 54429, before the custom serialization flag.
+        block.write(&mut encoder, true, 54429);
 
         let actual = encoder.get_buffer();
         assert_eq!(actual, expected);
@@ -483,16 +486,39 @@ mod test {
         ];
 
         let mut cursor = Cursor::new(&source[..]);
-        let actual = Block::load(&mut cursor, Tz::UTC, true).unwrap();
+        let actual = Block::load(&mut cursor, Tz::UTC, true, 54429).unwrap();
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_custom_serialization_is_an_error() {
+        // Block info, one column of one row, a UInt8 flagged as custom.
+        let mut source = vec![1, 0, 2, 255, 255, 255, 255, 0, 1, 1];
+        source.extend([1, b's', 5, b'U', b'I', b'n', b't', b'8', 1, 42]);
+        // Before sparse columns (54465), a set flag is an error.
+        let err = Block::<Simple>::load(&mut Cursor::new(&source[..]), Tz::UTC, false, 54459)
+            .unwrap_err();
+        assert!(err.to_string().contains("custom serialization"), "{err}");
+        // From then on the kind follows: 42 is none of them.
+        let revision = crate::client_info::CLICK_HOUSE_REVISION;
+        let err = Block::<Simple>::load(&mut Cursor::new(&source[..]), Tz::UTC, false, revision)
+            .unwrap_err();
+        assert!(err.to_string().contains("serialization kind 42"), "{err}");
+
+        // Without the flag, the same column reads.
+        source[18] = 0;
+        let block =
+            Block::<Simple>::load(&mut Cursor::new(&source[..]), Tz::UTC, false, revision).unwrap();
+        let value: u8 = block.get(0, "s").unwrap();
+        assert_eq!(value, 42);
     }
 
     #[test]
     fn test_read_empty_block() {
         let source = [1, 0, 2, 255, 255, 255, 255, 0, 0, 0];
         let mut cursor = Cursor::new(&source[..]);
-        match Block::<Simple>::load(&mut cursor, *DEFAULT_TZ, false) {
+        match Block::<Simple>::load(&mut cursor, *DEFAULT_TZ, false, 54429) {
             Ok(block) => assert!(block.is_empty()),
             Err(_) => unreachable!(),
         }
@@ -585,10 +611,20 @@ mod test {
         let block = Block::<Simple>::new().column("y", vec![Some(1_u8), None]);
 
         let mut encoder = Encoder::new();
-        block.write(&mut encoder, false);
+        block.write(
+            &mut encoder,
+            false,
+            crate::client_info::CLICK_HOUSE_REVISION,
+        );
 
         let mut reader = Cursor::new(encoder.get_buffer_ref());
-        let rblock = Block::load(&mut reader, *DEFAULT_TZ, false).unwrap();
+        let rblock = Block::load(
+            &mut reader,
+            *DEFAULT_TZ,
+            false,
+            crate::client_info::CLICK_HOUSE_REVISION,
+        )
+        .unwrap();
 
         assert_eq!(block, rblock);
     }

@@ -8,8 +8,8 @@ use std::{
 use chrono_tz::Tz;
 
 use crate::{
-    binary::{Encoder, ReadEx},
-    errors::{Error, FromSqlError, Result},
+    binary::{protocol, Encoder, ReadEx},
+    errors::{DriverError, Error, FromSqlError, Result},
     types::{
         column::{
             column_data::ArcColumnData,
@@ -42,6 +42,7 @@ mod decimal;
 mod enums;
 mod factory;
 pub(crate) mod fixed_string;
+mod gather;
 mod ip;
 pub mod iter;
 mod list;
@@ -50,6 +51,7 @@ mod map;
 mod nullable;
 mod numeric;
 mod simple_agg_func;
+mod sparse;
 mod string;
 mod string_pool;
 mod util;
@@ -177,11 +179,33 @@ impl<K: ColumnType> Column<K> {
 }
 
 impl<K: ColumnType> Column<K> {
-    pub(crate) fn read<R: ReadEx>(reader: &mut R, size: usize, tz: Tz) -> Result<Column<K>> {
+    pub(crate) fn read<R: ReadEx>(
+        reader: &mut R,
+        size: usize,
+        tz: Tz,
+        revision: u64,
+    ) -> Result<Column<K>> {
         let name = reader.read_string()?;
         let type_name = reader.read_string()?;
-        let data =
-            <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, &type_name, size, tz)?;
+        // Sparse columns come to clients of 54465 and later (other custom kinds
+        // only to later revisions than this client's).
+        let mut kinds = None;
+        if revision >= protocol::DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
+            let has_custom: u8 = reader.read_scalar()?;
+            if has_custom != 0 {
+                if revision < protocol::DBMS_MIN_REVISION_WITH_SPARSE_SERIALIZATION {
+                    return Err(Error::Driver(DriverError::Deserialize(
+                        format!("column `{name}` of {type_name} has a custom serialization").into(),
+                    )));
+                }
+                kinds = Some(sparse::Kinds::read(reader, &type_name)?);
+            }
+        }
+        // No rows are no bytes of data, sparse or not.
+        let data = match &kinds {
+            Some(kinds) if size > 0 => sparse::load(reader, &type_name, size, tz, kinds)?,
+            _ => <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, &type_name, size, tz)?,
+        };
         let column = Self {
             name,
             data,
@@ -205,9 +229,12 @@ impl<K: ColumnType> Column<K> {
         self.data.at(index)
     }
 
-    pub(crate) fn write(&self, encoder: &mut Encoder) {
+    pub(crate) fn write(&self, encoder: &mut Encoder, revision: u64) {
         encoder.string(&self.name);
         encoder.string(self.data.sql_type().to_string().as_ref());
+        if revision >= protocol::DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
+            encoder.write(0_u8); // no custom serialization
+        }
         let len = self.data.len();
         self.data.save(encoder, 0, len);
     }

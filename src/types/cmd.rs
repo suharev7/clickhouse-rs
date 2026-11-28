@@ -1,3 +1,5 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use log::trace;
 
 use crate::{
@@ -11,6 +13,8 @@ use crate::{
 /// Represents Clickhouse commands.
 pub(crate) enum Cmd {
     Hello(Context),
+    /// Sent after the server's Hello at this negotiated revision, not answered.
+    Addendum(u64),
     Ping,
     SendQuery(Query, Context),
     SendData(Block, Context),
@@ -35,6 +39,7 @@ enum SettingsBinaryFormat {
 fn encode_command(cmd: &Cmd) -> Result<Vec<u8>> {
     match cmd {
         Cmd::Hello(context) => encode_hello(context),
+        Cmd::Addendum(revision) => Ok(encode_addendum(*revision)),
         Cmd::Ping => Ok(encode_ping()),
         Cmd::SendQuery(query, context) => encode_query(query, context),
         Cmd::SendData(block, context) => encode_data(block, context),
@@ -78,42 +83,88 @@ fn encode_cancel() -> Vec<u8> {
 fn encode_query(query: &Query, context: &Context) -> Result<Vec<u8>> {
     trace!("[send query] {}", query.get_sql());
 
-    // DBMS_MIN_REVISION_WITH_CLIENT_INFO
+    // The fields of ClientInfo::write and Connection::sendQuery, by revision.
+    let revision = client_info::negotiated(context.server_info.revision);
     let mut encoder = Encoder::new();
     encoder.uvarint(protocol::CLIENT_QUERY);
     encoder.string("");
 
     {
         let hostname = &context.hostname;
-        encoder.uvarint(1);
-        encoder.string("");
-        encoder.string(query.get_id()); // initial_query_id;
-        encoder.string("[::ffff:127.0.0.1]:0");
-        encoder.uvarint(1); // iface type TCP;
-        encoder.string(hostname);
-        encoder.string(hostname);
+        encoder.uvarint(1); // query kind: initial
+        encoder.string(""); // initial user
+        encoder.string(query.get_id()); // initial query id
+        encoder.string("[::ffff:127.0.0.1]:0"); // initial address
+        if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_INITIAL_QUERY_START_TIME {
+            encoder.write(start_time_microseconds());
+        }
+        encoder.uvarint(1); // interface: TCP
+        encoder.string(hostname); // OS user
+        encoder.string(hostname); // client host name
     }
     client_info::write(&mut encoder);
 
-    if context.server_info.revision >= protocol::DBMS_MIN_REVISION_WITH_QUOTA_KEY_IN_CLIENT_INFO {
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_QUOTA_KEY_IN_CLIENT_INFO {
         encoder.string("");
     }
 
-    if context.server_info.revision >= protocol::DBMS_MIN_REVISION_WITH_VERSION_PATCH {
+    if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_DISTRIBUTED_DEPTH {
         encoder.uvarint(0);
+    }
+
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_VERSION_PATCH {
+        encoder.uvarint(0);
+    }
+
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_OPENTELEMETRY {
+        encoder.write(0_u8); // no trace context
+    }
+
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_PARALLEL_REPLICAS {
+        encoder.uvarint(0); // collaborate with the initiator
+        encoder.uvarint(0); // count of participating replicas
+        encoder.uvarint(0); // number of the current replica
+    }
+
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_QUERY_AND_LINE_NUMBERS {
+        encoder.uvarint(0); // number of the query in a script
+        encoder.uvarint(0); // its line
+    }
+
+    if revision >= protocol::DBMS_MIN_REVISON_WITH_JWT_IN_INTERSERVER {
+        encoder.write(0_u8); // no JWT
+    }
+
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_CLIENT_AGENT_IN_CLIENT_INFO {
+        encoder.string(""); // no client agent
+    }
+
+    if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_INTERNAL_QUERY_FLAG {
+        encoder.write(0_u8); // not a query the server runs for itself
+    }
+
+    if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_INTERSERVER_CURRENT_ROLES {
+        encoder.write(0_u8); // no current roles
     }
 
     let options = context.options.get()?;
 
-    let settings_format = if context.server_info.revision
-        >= protocol::DBMS_MIN_REVISION_WITH_SETTINGS_SERIALIZED_AS_STRINGS
-    {
-        SettingsBinaryFormat::Strings
-    } else {
-        SettingsBinaryFormat::Old
-    };
+    let settings_format =
+        if revision >= protocol::DBMS_MIN_REVISION_WITH_SETTINGS_SERIALIZED_AS_STRINGS {
+            SettingsBinaryFormat::Strings
+        } else {
+            SettingsBinaryFormat::Old
+        };
 
     serialize_settings(&mut encoder, &options, settings_format);
+
+    if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_INTERSERVER_EXTERNALLY_GRANTED_ROLES {
+        encoder.string(""); // no roles granted by another server
+    }
+
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_INTERSERVER_SECRET {
+        encoder.string(""); // no cluster secret: not a query between servers
+    }
 
     encoder.uvarint(protocol::STATE_COMPLETE);
 
@@ -123,12 +174,41 @@ fn encode_query(query: &Query, context: &Context) -> Result<Vec<u8>> {
         protocol::COMPRESS_DISABLE
     });
 
-    let options = context.options.get()?;
-
     encoder.string(query.get_sql());
-    Block::<Simple>::default().send_data(&mut encoder, options.compression);
+
+    if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_PARAMETERS {
+        encoder.string(""); // end of the query parameters
+    }
+
+    Block::<Simple>::default().send_data(&mut encoder, options.compression, revision);
 
     Ok(encoder.get_buffer())
+}
+
+/// The start of an initial query in microseconds since the epoch, as
+/// clickhouse-client sends it.
+fn start_time_microseconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as i64)
+}
+
+/// The addendum a client sends right after the server's Hello: the quota key
+/// and, from 54470, the framing it sends and takes: never chunked.
+fn encode_addendum(revision: u64) -> Vec<u8> {
+    trace!("[addendum]     -> quota key");
+
+    let mut encoder = Encoder::new();
+    encoder.string("");
+    if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_CHUNKED_PACKETS {
+        encoder.string("notchunked");
+        encoder.string("notchunked");
+    }
+    // This client takes no part in the parallel replicas protocol.
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_VERSIONED_PARALLEL_REPLICAS_PROTOCOL {
+        encoder.uvarint(0);
+    }
+    encoder.get_buffer()
 }
 
 fn serialize_settings(encoder: &mut Encoder, options: &Options, format: SettingsBinaryFormat) {
@@ -158,7 +238,8 @@ fn serialize_settings(encoder: &mut Encoder, options: &Options, format: Settings
 fn encode_data(block: &Block, context: &Context) -> Result<Vec<u8>> {
     let mut encoder = Encoder::new();
     let options = context.options.get()?;
-    block.send_data(&mut encoder, options.compression);
+    let revision = client_info::negotiated(context.server_info.revision);
+    block.send_data(&mut encoder, options.compression, revision);
     Ok(encoder.get_buffer())
 }
 

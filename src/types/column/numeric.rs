@@ -1,5 +1,5 @@
 use chrono_tz::Tz;
-use std::{mem, sync::Arc};
+use std::{any::Any, mem, sync::Arc};
 
 use crate::{
     binary::{Encoder, ReadEx},
@@ -8,7 +8,7 @@ use crate::{
         column::{
             array::ArrayColumnData, nullable::NullableColumnData, ArcColumnWrapper, ColumnWrapper,
         },
-        HasSqlType, Marshal, SqlType, StatBuffer, Unmarshal, Value, ValueRef,
+        HasSqlType, Int256, Marshal, SqlType, StatBuffer, UInt256, Unmarshal, Value, ValueRef,
     },
 };
 
@@ -204,6 +204,15 @@ where
     }
 
     fn at(&self, index: usize) -> ValueRef {
+        // 256-bit integers are borrowed from the column, so that a ValueRef
+        // stays 32 bytes; the type test is resolved at compile time.
+        let item: &dyn Any = self.data.get(index);
+        if let Some(v) = item.downcast_ref::<Int256>() {
+            return ValueRef::Int256(v);
+        }
+        if let Some(v) = item.downcast_ref::<UInt256>() {
+            return ValueRef::UInt256(v);
+        }
         let v: Value = self.data.at(index).into();
         match v {
             Value::Bool(x) => ValueRef::Bool(x),

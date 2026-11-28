@@ -22,6 +22,10 @@ where
         self.data[index]
     }
 
+    pub(crate) fn get(&self, index: usize) -> &T {
+        &self.data[index]
+    }
+
     pub fn push(&mut self, value: T) {
         self.data.push(value);
     }

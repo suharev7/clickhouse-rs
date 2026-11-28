@@ -55,7 +55,7 @@ async fn test_the_server_reads_the_client_info() {
         .unwrap();
     assert_eq!(block.row_count(), 1, "{block:?}");
     let revision: u32 = block.get(0, "client_revision").unwrap();
-    assert_eq!(revision, 54459);
+    assert_eq!(revision, 54481);
     let name: String = block.get(0, "client_name").unwrap();
     assert_eq!(name, "Rust SQLDriver");
     let interface: u8 = block.get(0, "interface").unwrap();
@@ -117,4 +117,44 @@ async fn test_logs_and_profile_events_between_data() {
 
     // The connection is still in step for the next query.
     client.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_server_that_requires_chunked_packets_is_an_error() {
+    // Hello from a server at revision 54470 that sends and takes only
+    // chunked packets: name, major, minor, revision, time zone, display name,
+    // patch, framing, no password rules, nonce.
+    let mut hello = vec![0x00, 10];
+    hello.extend_from_slice(b"ClickHouse");
+    hello.extend_from_slice(&[26, 11, 0xC6, 0xA9, 0x03]);
+    for text in ["UTC", "server"] {
+        hello.push(text.len() as u8);
+        hello.extend_from_slice(text.as_bytes());
+    }
+    hello.push(1);
+    for text in ["chunked", "chunked"] {
+        hello.push(text.len() as u8);
+        hello.extend_from_slice(text.as_bytes());
+    }
+    hello.push(0);
+    hello.extend_from_slice(&[0; 8]);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &hello).await;
+            // Keep the connection open: the client gives up, not the server.
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+
+    let pool = Pool::new(format!(
+        "tcp://127.0.0.1:{port}?connection_timeout=5s&ping_timeout=5s&send_retries=0"
+    ));
+    let err = pool.get_handle().await.unwrap_err();
+    assert!(err.to_string().contains("chunked"), "{err}");
 }

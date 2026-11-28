@@ -31,7 +31,7 @@ pub(crate) use self::{chunk_iterator::ChunkIterator, row::BlockRef};
 mod block_info;
 mod builder;
 mod chunk_iterator;
-mod compressed;
+pub(crate) mod compressed;
 mod row;
 
 pub(crate) const INSERT_BLOCK_SIZE: usize = 1_048_576;
@@ -496,10 +496,15 @@ mod test {
         // Block info, one column of one row, a UInt8 flagged as custom.
         let mut source = vec![1, 0, 2, 255, 255, 255, 255, 0, 1, 1];
         source.extend([1, b's', 5, b'U', b'I', b'n', b't', b'8', 1, 42]);
+        // Before sparse columns (54465), a set flag is an error.
+        let err = Block::<Simple>::load(&mut Cursor::new(&source[..]), Tz::UTC, false, 54459)
+            .unwrap_err();
+        assert!(err.to_string().contains("custom serialization"), "{err}");
+        // From then on the kind follows: 42 is none of them.
         let revision = crate::client_info::CLICK_HOUSE_REVISION;
         let err = Block::<Simple>::load(&mut Cursor::new(&source[..]), Tz::UTC, false, revision)
             .unwrap_err();
-        assert!(err.to_string().contains("custom serialization"), "{err}");
+        assert!(err.to_string().contains("serialization kind 42"), "{err}");
 
         // Without the flag, the same column reads.
         source[18] = 0;

@@ -50,6 +50,7 @@ mod map;
 mod nullable;
 mod numeric;
 mod simple_agg_func;
+mod sparse;
 mod string;
 mod string_pool;
 mod util;
@@ -185,18 +186,26 @@ impl<K: ColumnType> Column<K> {
     ) -> Result<Column<K>> {
         let name = reader.read_string()?;
         let type_name = reader.read_string()?;
-        // Sparse and the other custom kinds are sent only to clients of later
-        // revisions; this one gets the plain format, flagged as such.
+        // Sparse columns come to clients of 54465 and later (other custom kinds
+        // only to later revisions than this client's).
+        let mut kinds = None;
         if revision >= protocol::DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
             let has_custom: u8 = reader.read_scalar()?;
             if has_custom != 0 {
-                return Err(Error::Driver(DriverError::Deserialize(
-                    format!("column `{name}` of {type_name} has a custom serialization").into(),
-                )));
+                if revision < protocol::DBMS_MIN_REVISION_WITH_SPARSE_SERIALIZATION {
+                    return Err(Error::Driver(DriverError::Deserialize(
+                        format!("column `{name}` of {type_name} has a custom serialization")
+                            .into(),
+                    )));
+                }
+                kinds = Some(sparse::Kinds::read(reader, &type_name)?);
             }
         }
-        let data =
-            <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, &type_name, size, tz)?;
+        // No rows are no bytes of data, sparse or not.
+        let data = match &kinds {
+            Some(kinds) if size > 0 => sparse::load(reader, &type_name, size, tz, kinds)?,
+            _ => <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, &type_name, size, tz)?,
+        };
         let column = Self {
             name,
             data,

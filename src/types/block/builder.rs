@@ -7,8 +7,8 @@ use crate::{
     errors::{Error, FromSqlError, Result},
     types::{
         block::ColumnIdx,
-        column::{datetime64::DEFAULT_TZ, ArcColumnWrapper, ColumnData},
-        Column, ColumnType, Value,
+        column::{datetime64::DEFAULT_TZ, variant::variants_take, ArcColumnWrapper, ColumnData},
+        Column, ColumnType, SqlType, Value,
     },
     Block,
 };
@@ -110,6 +110,29 @@ fn put_param<K: ColumnType>(
         Err(err) => return Err(err),
     };
 
+    // A value no alternative of a Variant takes, at any depth, is an error,
+    // not a panic.
+    let sql_type = block.columns[col_index].sql_type();
+    // A JSON column takes objects, and one of texts texts too.
+    if matches!(sql_type, SqlType::Json(_)) {
+        let takes = match &value {
+            Value::Json(_) => true,
+            Value::String(_) => block.columns[col_index].data.json_parts().is_none(),
+            _ => false,
+        };
+        if !takes {
+            return Err(Error::FromSql(FromSqlError::InvalidType {
+                src: SqlType::from(value).to_string(),
+                dst: sql_type.to_string(),
+            }));
+        }
+    }
+    if !variants_take(&sql_type, &value) {
+        return Err(Error::FromSql(FromSqlError::InvalidType {
+            src: SqlType::from(value).to_string(),
+            dst: sql_type.to_string(),
+        }));
+    }
     block.columns[col_index].push(value);
     Ok(())
 }

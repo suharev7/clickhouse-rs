@@ -221,6 +221,7 @@ where
 
             Value::Float32(x) => ValueRef::Float32(x),
             Value::Float64(x) => ValueRef::Float64(x),
+            Value::BFloat16(x) => ValueRef::BFloat16(x),
 
             _ => panic!("can't convert value to value_ref."),
         }

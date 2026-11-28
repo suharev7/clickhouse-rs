@@ -22,7 +22,7 @@ use crate::{
             StringPool,
         },
         decimal::NoBits,
-        Column, ColumnType, Complex, Decimal, Simple, SqlType,
+        BFloat16, Column, ColumnType, Complex, Decimal, Simple, SqlType,
     },
 };
 
@@ -80,7 +80,9 @@ simple_num_iterable! {
     f64: Float64,
 
     i128: Int128,
-    u128: UInt128
+    u128: UInt128,
+
+    BFloat16: BFloat16
 }
 
 macro_rules! iterator {

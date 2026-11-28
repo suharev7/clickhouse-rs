@@ -32,6 +32,7 @@ mod block_info;
 mod builder;
 mod chunk_iterator;
 pub(crate) mod compressed;
+pub(crate) mod pending;
 mod row;
 
 pub(crate) const INSERT_BLOCK_SIZE: usize = 1_048_576;

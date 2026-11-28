@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Marks the last group of defaults (`END_OF_GRANULE_FLAG`).
-const END_OF_GRANULE: u64 = 1 << 62;
+pub(super) const END_OF_GRANULE: u64 = 1 << 62;
 
 /// `SerializationKind`: the kinds in a stack of them.
 const KIND_DEFAULT: u8 = 0;
@@ -36,8 +36,8 @@ const KIND_REPLICATED: u8 = 3;
 /// custom flag (`serialializeKindStackBinary`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Kinds {
-    sparse: bool,
-    replicated: bool,
+    pub(super) sparse: bool,
+    pub(super) replicated: bool,
 }
 
 impl Kinds {

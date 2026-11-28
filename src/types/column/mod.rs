@@ -48,6 +48,7 @@ pub mod iter;
 mod list;
 mod low_cardinality;
 mod map;
+pub(crate) mod measure;
 mod nullable;
 mod numeric;
 mod simple_agg_func;

@@ -17,12 +17,12 @@ use log::trace;
 use pin_project::pin_project;
 
 use crate::{
-    binary::Parser,
+    binary::{protocol, Parser},
     client_info,
     errors::{DriverError, Error, Result},
     io::{read_to_end::read_to_end, Stream as InnerStream},
     pool::{Inner, Pool},
-    types::{Block, Cmd, Packet},
+    types::{block::pending::PendingBlock, Block, Cmd, Packet},
 };
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -54,6 +54,8 @@ pub(crate) struct ClickhouseTransport {
     // revision: u64,
     // compress: bool,
     info: TransportInfo,
+    // The Data packet being read as its bytes arrive
+    pending: PendingBlock,
     // Whether there are unread packets
     pub(crate) inconsistent: bool,
     status: Arc<TransportStatus>,
@@ -91,6 +93,7 @@ impl ClickhouseTransport {
                 revision: 0,
                 compress,
             },
+            pending: PendingBlock::default(),
             inconsistent: false,
             status: Arc::new(TransportStatus::new(pool)),
         }
@@ -162,12 +165,33 @@ impl<'p> ClickhouseTransportProj<'p> {
         // shifted out one by one.
         let mut consumed = 0;
         let ret = loop {
-            let mut cursor = Cursor::new(&self.rd[consumed..]);
-            let res = {
-                let mut parser = Parser::new(&mut cursor, self.info);
-                parser.parse_next(self.info.revision)
+            let input = &self.rd[consumed..];
+            let (res, pos) = match (self.info.timezone, is_block_packet(input)) {
+                // A block is parsed once it is all there.
+                (Some(tz), true) => {
+                    match self
+                        .pending
+                        .parse(input, tz, self.info.compress, self.info.revision)
+                    {
+                        Ok((block, len)) => (Ok(Some(Packet::Block(block))), len),
+                        Err(e) if e.is_would_block() => (Err(e), 0),
+                        // Nothing after a block that cannot be read can be:
+                        // drop the bytes and end the connection.
+                        Err(e) => {
+                            *self.done = true;
+                            (Err(e), input.len())
+                        }
+                    }
+                }
+                _ => {
+                    let mut cursor = Cursor::new(input);
+                    let res = {
+                        let mut parser = Parser::new(&mut cursor, self.info);
+                        parser.parse_next(self.info.revision)
+                    };
+                    (res, cursor.position() as usize)
+                }
             };
-            let pos = cursor.position() as usize;
 
             if let Ok(Some(Packet::Hello(_, ref packet))) = res {
                 self.info.timezone = Some(packet.timezone);
@@ -208,6 +232,15 @@ impl<'p> ClickhouseTransportProj<'p> {
 
         ret
     }
+}
+
+/// Whether `input` starts a packet that holds a block: Data, Totals or
+/// Extremes, whose types are one byte.
+fn is_block_packet(input: &[u8]) -> bool {
+    matches!(
+        input.first().map(|&kind| u64::from(kind)),
+        Some(protocol::SERVER_DATA | protocol::SERVER_TOTALS | protocol::SERVER_EXTREMES)
+    )
 }
 
 impl ClickhouseTransport {

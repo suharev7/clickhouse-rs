@@ -39,13 +39,16 @@ impl StringColumnData {
         if reader.string_size_stream() {
             return Self::load_with_size_stream(reader, size);
         }
-        let mut data = Self::with_capacity(size);
-
+        // Each string after its length, into one buffer grown as they come.
+        let mut chunk = Vec::new();
+        let mut ends = Vec::with_capacity(size.min(1 << 20));
         for _ in 0..size {
-            reader.read_str_into_buffer(&mut data.pool)?;
+            reader.read_str_onto(&mut chunk)?;
+            ends.push(chunk.len() as u64);
         }
-
-        Ok(data)
+        Ok(Self {
+            pool: pool_from(chunk, &ends)?,
+        })
     }
 
     /// Where each row ends, counted from the first one, then the bytes of
@@ -68,13 +71,18 @@ impl StringColumnData {
         }
         let total = usize::try_from(last).map_err(|_| Error::Driver(DriverError::Overflow))?;
         let chunk = read_in_parts(reader, total)?;
-        let pool = StringPool::from_chunk(chunk, &ends).ok_or_else(|| {
-            Error::Driver(DriverError::Deserialize(
-                "string offsets past their bytes".into(),
-            ))
-        })?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool: pool_from(chunk, &ends)?,
+        })
     }
+}
+
+fn pool_from(chunk: Vec<u8>, ends: &[u64]) -> Result<StringPool> {
+    StringPool::from_chunk(chunk, ends).ok_or_else(|| {
+        Error::Driver(DriverError::Deserialize(
+            "string offsets past their bytes".into(),
+        ))
+    })
 }
 
 /// `len` bytes, in parts of at most a MiB as they arrive, so that a corrupt

@@ -13,8 +13,8 @@ use crate::{
     },
 };
 
-const NEED_GLOBAL_DICTIONARY_BIT: u64 = 1u64 << 8;
-const HAS_ADDITIONAL_KEYS_BIT: u64 = 1u64 << 9;
+pub(super) const NEED_GLOBAL_DICTIONARY_BIT: u64 = 1u64 << 8;
+pub(super) const HAS_ADDITIONAL_KEYS_BIT: u64 = 1u64 << 9;
 const NEED_UPDATE_DICTIONARY_BIT: u64 = 1u64 << 10;
 
 const TUINT8: u64 = 0;
@@ -22,8 +22,8 @@ const TUINT16: u64 = 1;
 const TUINT32: u64 = 2;
 const TUINT64: u64 = 3;
 
-const LOW_CARDINALITY_VERSION: u64 = 1;
-const INDEX_TYPE_MASK: u64 = 0xff;
+pub(super) const LOW_CARDINALITY_VERSION: u64 = 1;
+pub(super) const INDEX_TYPE_MASK: u64 = 0xff;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum IndexType {

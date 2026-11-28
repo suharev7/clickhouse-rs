@@ -2,7 +2,7 @@ use std::{io, mem::MaybeUninit};
 
 use crate::{
     errors::{DriverError, Error, Result},
-    types::{column::StringPool, StatBuffer, Unmarshal},
+    types::{StatBuffer, Unmarshal},
 };
 
 pub(crate) trait ReadEx {
@@ -13,7 +13,9 @@ pub(crate) trait ReadEx {
     fn read_string(&mut self) -> Result<String>;
     fn skip_string(&mut self) -> Result<()>;
     fn read_uvarint(&mut self) -> Result<u64>;
-    fn read_str_into_buffer(&mut self, pool: &mut StringPool) -> Result<()>;
+    /// Appends a string, read after its length, to `buffer`. On an error the
+    /// buffer may hold part of it.
+    fn read_str_onto(&mut self, buffer: &mut Vec<u8>) -> Result<()>;
 
     /// Whether String columns come as the end offsets of their rows, then
     /// all their bytes (`WITH_SIZE_STREAM`, revision 54492), instead of each
@@ -68,8 +70,8 @@ impl<R: ReadEx + ?Sized> ReadEx for ColumnReader<'_, R> {
         self.inner.read_uvarint()
     }
 
-    fn read_str_into_buffer(&mut self, pool: &mut StringPool) -> Result<()> {
-        self.inner.read_str_into_buffer(pool)
+    fn read_str_onto(&mut self, buffer: &mut Vec<u8>) -> Result<()> {
+        self.inner.read_str_onto(buffer)
     }
 
     fn string_size_stream(&self) -> bool {
@@ -162,10 +164,22 @@ where
         }
     }
 
-    fn read_str_into_buffer(&mut self, pool: &mut StringPool) -> Result<()> {
-        let str_len = self.read_uvarint()? as usize;
-        let buffer = pool.allocate(str_len);
-        self.read_bytes(buffer)?;
+    fn read_str_onto(&mut self, buffer: &mut Vec<u8>) -> Result<()> {
+        let mut left = usize::try_from(self.read_uvarint()?)
+            .map_err(|_| Error::Driver(DriverError::Overflow))?;
+        // The buffer holds the strings before this one too.
+        if left > isize::MAX as usize - buffer.len() {
+            return Err(Error::Driver(DriverError::Overflow));
+        }
+        // Grown in parts as the bytes arrive, so that a corrupt length
+        // cannot allocate memory that the data never fills.
+        while left > 0 {
+            let part = left.min(1 << 20);
+            let start = buffer.len();
+            buffer.resize(start + part, 0);
+            self.read_bytes(&mut buffer[start..])?;
+            left -= part;
+        }
         Ok(())
     }
 }

@@ -143,7 +143,7 @@ mod test {
     use std::io::Cursor;
 
     use super::*;
-    use crate::types::{column::datetime64::DEFAULT_TZ, Block, Simple};
+    use crate::types::{column::datetime64::DEFAULT_TZ, Block, Compression, Simple};
 
     #[test]
     fn test_write_and_read() {
@@ -153,7 +153,7 @@ mod test {
         );
 
         let mut encoder = Encoder::new();
-        block.write(&mut encoder, false);
+        block.write(&mut encoder, Compression::None).unwrap();
 
         let mut reader = Cursor::new(encoder.get_buffer_ref());
         let rblock = Block::load(&mut reader, *DEFAULT_TZ, false).unwrap();

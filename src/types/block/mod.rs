@@ -1,16 +1,6 @@
-use std::{
-    cmp,
-    default::Default,
-    fmt,
-    io::{Cursor, Read},
-    marker::PhantomData,
-    os::raw::c_char,
-};
+use std::{cmp, default::Default, fmt, io::Read, marker::PhantomData};
 
-use byteorder::{LittleEndian, WriteBytesExt};
 use chrono_tz::Tz;
-use clickhouse_rs_cityhash_sys::city_hash_128;
-use lz4::liblz4::{LZ4_compressBound, LZ4_compress_default};
 
 use crate::{
     binary::{protocol, Encoder, ReadEx},
@@ -24,14 +14,18 @@ use crate::{
 pub use self::{
     block_info::BlockInfo,
     builder::{RCons, RNil, RowBuilder},
+    compression::Compression,
     row::{Row, Rows},
 };
-pub(crate) use self::{chunk_iterator::ChunkIterator, row::BlockRef};
+pub(crate) use self::{
+    chunk_iterator::ChunkIterator, compression::DEFAULT_ZSTD_LEVEL, row::BlockRef,
+};
 
 mod block_info;
 mod builder;
 mod chunk_iterator;
 mod compressed;
+mod compression;
 mod row;
 
 pub(crate) const INSERT_BLOCK_SIZE: usize = 1_048_576;
@@ -326,52 +320,51 @@ impl<K: ColumnType> Block<K> {
         })
     }
 
-    pub(crate) fn write(&self, encoder: &mut Encoder, compress: bool) {
-        if compress {
-            let mut tmp_encoder = Encoder::new();
-            self.write(&mut tmp_encoder, false);
-            let tmp = tmp_encoder.get_buffer();
+    #[cfg(test)]
+    pub(crate) fn write(&self, encoder: &mut Encoder, compression: Compression) -> Result<()> {
+        self.write_with(encoder, compression, compression::DEFAULT_ZSTD_LEVEL)
+    }
 
-            let mut buf = Vec::new();
-            let size;
-            unsafe {
-                buf.resize(9 + LZ4_compressBound(tmp.len() as i32) as usize, 0_u8);
-                size = LZ4_compress_default(
-                    tmp.as_ptr() as *const c_char,
-                    (buf.as_mut_ptr() as *mut c_char).add(9),
-                    tmp.len() as i32,
-                    buf.len() as i32,
-                );
-            }
-            buf.resize(9 + size as usize, 0_u8);
+    fn write_with(
+        &self,
+        encoder: &mut Encoder,
+        compression: Compression,
+        zstd_level: i32,
+    ) -> Result<()> {
+        if !compression.is_enabled() {
+            self.write_raw(encoder);
+            return Ok(());
+        }
 
-            let buf_len = buf.len() as u32;
-            {
-                let mut cursor = Cursor::new(&mut buf);
-                cursor.write_u8(0x82).unwrap();
-                cursor.write_u32::<LittleEndian>(buf_len).unwrap();
-                cursor.write_u32::<LittleEndian>(tmp.len() as u32).unwrap();
-            }
+        let mut raw = Encoder::new();
+        self.write_raw(&mut raw);
+        compression::compress(
+            compression,
+            zstd_level,
+            raw.get_buffer_ref(),
+            encoder.buffer_mut(),
+        )
+    }
 
-            let hash = city_hash_128(&buf);
-            encoder.write(hash.lo);
-            encoder.write(hash.hi);
-            encoder.write_bytes(buf.as_ref());
-        } else {
-            self.info.write(encoder);
-            encoder.uvarint(self.column_count() as u64);
-            encoder.uvarint(self.row_count() as u64);
+    fn write_raw(&self, encoder: &mut Encoder) {
+        self.info.write(encoder);
+        encoder.uvarint(self.column_count() as u64);
+        encoder.uvarint(self.row_count() as u64);
 
-            for column in &self.columns {
-                column.write(encoder);
-            }
+        for column in &self.columns {
+            column.write(encoder);
         }
     }
 
-    pub(crate) fn send_data(&self, encoder: &mut Encoder, compress: bool) {
+    pub(crate) fn send_data(
+        &self,
+        encoder: &mut Encoder,
+        compression: Compression,
+        zstd_level: i32,
+    ) -> Result<()> {
         encoder.uvarint(protocol::CLIENT_DATA);
         encoder.string(""); // temporary table
-        self.write(encoder, compress);
+        self.write_with(encoder, compression, zstd_level)
     }
 
     pub(crate) fn chunks(self, n: usize) -> ChunkIterator<K> {
@@ -444,6 +437,8 @@ fn text_cells<K: ColumnType>(data: &Column<K>) -> Vec<String> {
 
 #[cfg(test)]
 mod test {
+    use std::io::Cursor;
+
     use super::*;
     use crate::{row, types::column::datetime64::DEFAULT_TZ};
 
@@ -451,7 +446,9 @@ mod test {
     fn test_write_default() {
         let expected = [1_u8, 0, 2, 255, 255, 255, 255, 0, 0, 0];
         let mut encoder = Encoder::new();
-        Block::<Simple>::default().write(&mut encoder, false);
+        Block::<Simple>::default()
+            .write(&mut encoder, Compression::None)
+            .unwrap();
         assert_eq!(encoder.get_buffer_ref(), &expected)
     }
 
@@ -466,7 +463,7 @@ mod test {
         let block = Block::<Simple>::new().column("s", vec!["abc"]);
 
         let mut encoder = Encoder::new();
-        block.write(&mut encoder, true);
+        block.write(&mut encoder, Compression::Lz4).unwrap();
 
         let actual = encoder.get_buffer();
         assert_eq!(actual, expected);
@@ -486,6 +483,24 @@ mod test {
         let actual = Block::load(&mut cursor, Tz::UTC, true).unwrap();
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_compressed_round_trip() {
+        let strings: Vec<String> = (0..300_000).map(|i| format!("value {i}")).collect();
+        let numbers: Vec<u64> = (0..300_000).collect();
+        let expected = Block::<Simple>::new()
+            .column("s", strings)
+            .column("n", numbers);
+
+        for compression in [Compression::Lz4, Compression::Zstd] {
+            let mut encoder = Encoder::new();
+            expected.write(&mut encoder, compression).unwrap();
+
+            let mut cursor = Cursor::new(encoder.get_buffer_ref());
+            let actual = Block::load(&mut cursor, Tz::UTC, true).unwrap();
+            assert_eq!(actual, expected, "{compression}");
+        }
     }
 
     #[test]
@@ -585,7 +600,7 @@ mod test {
         let block = Block::<Simple>::new().column("y", vec![Some(1_u8), None]);
 
         let mut encoder = Encoder::new();
-        block.write(&mut encoder, false);
+        block.write(&mut encoder, Compression::None).unwrap();
 
         let mut reader = Cursor::new(encoder.get_buffer_ref());
         let rblock = Block::load(&mut reader, *DEFAULT_TZ, false).unwrap();

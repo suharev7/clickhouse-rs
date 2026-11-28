@@ -278,7 +278,7 @@ mod test {
     use super::*;
     use crate::{
         row,
-        types::{column::datetime64::DEFAULT_TZ, Simple},
+        types::{column::datetime64::DEFAULT_TZ, Compression, Simple},
         Block,
     };
     use std::{collections::HashMap, io::Cursor};
@@ -290,7 +290,7 @@ mod test {
         let block = Block::<Simple>::new().column("vals", vec![source]);
 
         let mut encoder = Encoder::new();
-        block.write(&mut encoder, false);
+        block.write(&mut encoder, Compression::None).unwrap();
 
         let mut reader = Cursor::new(encoder.get_buffer_ref());
         let rblock = Block::load(&mut reader, *DEFAULT_TZ, false).unwrap();

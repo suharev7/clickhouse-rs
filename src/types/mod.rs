@@ -56,8 +56,10 @@ pub(crate) struct Progress {
     pub rows: u64,
     pub bytes: u64,
     pub total_rows: u64,
+    pub total_bytes: u64,
     pub written_rows: u64,
     pub written_bytes: u64,
+    pub elapsed_ns: u64,
 }
 
 #[derive(Copy, Clone, Default, Debug, PartialEq)]
@@ -68,6 +70,8 @@ pub(crate) struct ProfileInfo {
     pub applied_limit: bool,
     pub rows_before_limit: u64,
     pub calculated_rows_before_limit: bool,
+    pub applied_aggregation: bool,
+    pub rows_before_aggregation: u64,
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -85,6 +89,10 @@ pub(crate) struct ServerInfo {
     pub timezone: Tz,
     pub display_name: String,
     pub patch_version: u64,
+    /// What the server sends and takes: chunked, notchunked, or either
+    /// with "_optional".
+    pub chunked_send: String,
+    pub chunked_recv: String,
 }
 
 impl fmt::Debug for ServerInfo {
@@ -119,6 +127,8 @@ impl Default for ServerInfo {
             timezone: *DEFAULT_TZ,
             display_name: "".into(),
             patch_version: 0,
+            chunked_send: "notchunked".into(),
+            chunked_recv: "notchunked".into(),
         }
     }
 }
@@ -336,6 +346,14 @@ pub enum SqlType {
     Enum16(Vec<(String, i16)>),
     SimpleAggregateFunction(SimpleAggFunc, &'static SqlType),
     Map(&'static SqlType, &'static SqlType),
+    /// A value of one of the types, or NULL. Each alternative has its name as
+    /// the server writes it (a `DateTime('UTC')` is read as a `DateTime`), and
+    /// the Variant is named and written in the order of
+    /// those names, as the server reads it.
+    Variant(Vec<(String, &'static SqlType)>),
+    /// A value of any type, or NULL, with the limit of types of
+    /// `Dynamic(max_types=N)`. Its column names the types of its values.
+    Dynamic(Option<usize>),
 }
 
 lazy_static! {
@@ -441,6 +459,15 @@ impl SqlType {
                 format!("Enum16({})", a.join(",")).into()
             }
             SqlType::Map(k, v) => format!("Map({}, {})", &k, &v).into(),
+            // In the order of the names, which the server reads it in.
+            SqlType::Variant(alternatives) => {
+                let mut names: Vec<&str> =
+                    alternatives.iter().map(|(name, _)| name.as_str()).collect();
+                names.sort_unstable();
+                format!("Variant({})", names.join(", ")).into()
+            }
+            SqlType::Dynamic(None) => "Dynamic".into(),
+            SqlType::Dynamic(Some(limit)) => format!("Dynamic(max_types={limit})").into(),
         }
     }
 

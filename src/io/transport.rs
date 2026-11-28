@@ -46,6 +46,8 @@ pub(crate) struct ClickhouseTransport {
     buf_is_incomplete: bool,
     // Current buffer to write to the socket
     wr: io::Cursor<Vec<u8>>,
+    // Whether bytes were written since the last flush of the socket
+    unflushed: bool,
     // Queued commands
     cmds: VecDeque<Cmd>,
     // Server time zone
@@ -84,6 +86,7 @@ impl ClickhouseTransport {
             rd: vec![],
             buf_is_incomplete: false,
             wr: io::Cursor::new(vec![]),
+            unflushed: false,
             cmds: VecDeque::new(),
             info: TransportInfo {
                 timezone: None,
@@ -226,6 +229,7 @@ impl ClickhouseTransport {
 
         match res {
             Poll::Ready(Ok(mut n)) => {
+                self.unflushed |= n > 0;
                 n += self.wr.position() as usize;
                 self.wr.set_position(n as u64);
                 Ok(true)
@@ -242,6 +246,18 @@ impl ClickhouseTransport {
         loop {
             if self.wr_is_empty() {
                 match self.cmds.pop_front() {
+                    // Everything is written; make sure it has left the client
+                    // before waiting for the reply.
+                    None if self.unflushed => {
+                        return match Pin::new(&mut self.inner).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => {
+                                self.unflushed = false;
+                                Poll::Ready(Ok(()))
+                            }
+                            Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
+                            Poll::Pending => Poll::Pending,
+                        };
+                    }
                     None => return Poll::Ready(Ok(())),
                     Some(cmd) => {
                         let bytes = cmd.get_packed_command()?;

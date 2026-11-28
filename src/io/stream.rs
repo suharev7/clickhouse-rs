@@ -125,4 +125,14 @@ impl Stream {
             StreamProj::Secure(stream) => stream.poll_write(cx, buf),
         }
     }
+
+    /// Pushes out what the stream still buffers. A TLS stream can accept all
+    /// of a write and still hold encrypted records that only a flush sends.
+    pub(crate) fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.project() {
+            StreamProj::Plain(stream) => stream.poll_flush(cx),
+            #[cfg(feature = "_tls")]
+            StreamProj::Secure(stream) => stream.poll_flush(cx),
+        }
+    }
 }

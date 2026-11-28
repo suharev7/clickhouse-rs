@@ -12,7 +12,7 @@ use crate::{
     types::{
         column::datetime64::to_datetime,
         value::{decode_ipv4, decode_ipv6},
-        Decimal, Enum16, Enum8, SqlType, ValueRef,
+        BFloat16, Decimal, Enum16, Enum8, SqlType, ValueRef,
     },
 };
 
@@ -270,7 +270,8 @@ from_sql_vec_impl! {
     u128: UInt128,
 
     f32: Float32,
-    f64: Float64
+    f64: Float64,
+    BFloat16: BFloat16
 }
 
 impl<'a, T> FromSql<'a> for Option<T>
@@ -352,7 +353,8 @@ from_sql_impl! {
     i128: Int128,
 
     f32: Float32,
-    f64: Float64
+    f64: Float64,
+    BFloat16: BFloat16
 }
 
 #[cfg(test)]

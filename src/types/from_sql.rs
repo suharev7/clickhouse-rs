@@ -10,7 +10,7 @@ use std::{
 use crate::{
     errors::{Error, FromSqlError, Result},
     types::{
-        column::datetime64::to_datetime,
+        column::{datetime64::to_datetime, time::ticks_to_duration},
         value::{decode_ipv4, decode_ipv6},
         Decimal, Enum16, Enum8, SqlType, ValueRef,
     },
@@ -49,6 +49,24 @@ impl<'a> FromSql<'a> for Decimal {
                 Err(Error::FromSql(FromSqlError::InvalidType {
                     src: from,
                     dst: "Decimal".into(),
+                }))
+            }
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for Duration {
+    fn from_sql(value: ValueRef<'a>) -> FromSqlResult<Self> {
+        match value {
+            ValueRef::Time(seconds) => Ok(Duration::seconds(seconds.into())),
+            ValueRef::Time64(ticks, precision) => {
+                ticks_to_duration(ticks, precision).ok_or(Error::FromSql(FromSqlError::OutOfRange))
+            }
+            _ => {
+                let from = SqlType::from(value).to_string();
+                Err(Error::FromSql(FromSqlError::InvalidType {
+                    src: from,
+                    dst: "Duration".into(),
                 }))
             }
         }
@@ -210,6 +228,7 @@ from_sql_vec_impl! {
     &'a [u8]: SqlType::String => |r| r.as_bytes(),
     Vec<u8>: SqlType::String => |r| r.as_bytes().map(<[u8]>::to_vec),
     NaiveDate: SqlType::Date => |r| Ok(r.into()),
+    Duration: SqlType::Time | SqlType::Time64(_) | SqlType::LowCardinality(SqlType::Time | SqlType::Time64(_)) => Duration::from_sql,
     DateTime<Tz>: SqlType::DateTime(_) => |r| Ok(r.into()),
     Enum8: SqlType::Enum8(_) => |r| Ok(r.into()),
     Enum16: SqlType::Enum16(_) => |r| Ok(r.into())

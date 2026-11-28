@@ -14,7 +14,10 @@ use either::Either;
 use uuid::Uuid;
 
 use crate::types::{
-    column::datetime64::{to_datetime, DEFAULT_TZ},
+    column::{
+        datetime64::{to_datetime, DEFAULT_TZ},
+        time::{duration_ticks, durations_precision, format_time},
+    },
     decimal::{Decimal, NoBits},
     DateConverter, DateTimeType, Enum16, Enum8, HasSqlType, SqlType,
 };
@@ -40,6 +43,10 @@ pub enum Value {
     Float32(f32),
     Float64(f64),
     Date(u16),
+    /// Seconds, negative and past 24 hours too.
+    Time(i32),
+    /// Ticks and their number of fraction digits.
+    Time64(i64, u32),
     DateTime(u32, Tz),
     DateTime64(i64, (u32, Tz)),
     ChronoDateTime(DateTime<Tz>),
@@ -73,6 +80,8 @@ impl Hash for Value {
             Self::UInt64(i) => i.hash(state),
             Self::UInt128(i) => i.hash(state),
             Self::Date(d) => d.hash(state),
+            Self::Time(t) => t.hash(state),
+            Self::Time64(t, p) => (t, p).hash(state),
             Self::DateTime(t, _) => t.hash(state),
             Self::DateTime64(t, (prec_a, _)) => (*t, *prec_a).hash(state),
             _ => unimplemented!(),
@@ -100,6 +109,8 @@ impl PartialEq for Value {
             (Value::Float32(a), Value::Float32(b)) => *a == *b,
             (Value::Float64(a), Value::Float64(b)) => *a == *b,
             (Value::Date(a), Value::Date(b)) => *a == *b,
+            (Value::Time(a), Value::Time(b)) => a == b,
+            (Value::Time64(a, pa), Value::Time64(b, pb)) => a == b && pa == pb,
             (Value::DateTime(a, tz_a), Value::DateTime(b, tz_b)) => {
                 let time_a = tz_a.timestamp_opt(i64::from(*a), 0).unwrap();
                 let time_b = tz_b.timestamp_opt(i64::from(*b), 0).unwrap();
@@ -168,6 +179,8 @@ impl Value {
             SqlType::Float32 => Value::Float32(0.0),
             SqlType::Float64 => Value::Float64(0.0),
             SqlType::Date => 0_u16.to_date(*DEFAULT_TZ).into(),
+            SqlType::Time => Value::Time(0),
+            SqlType::Time64(precision) => Value::Time64(0, precision),
             SqlType::DateTime(DateTimeType::DateTime64(_, _)) => {
                 Value::DateTime64(0, (1, *DEFAULT_TZ))
             }
@@ -239,6 +252,8 @@ impl fmt::Display for Value {
                     .unwrap();
                 fmt::Display::fmt(&date.format("%Y-%m-%d"), f)
             }
+            Value::Time(v) => f.write_str(&format_time(i64::from(*v), 0)),
+            Value::Time64(v, precision) => f.write_str(&format_time(*v, *precision)),
             Value::Nullable(v) => match v {
                 Either::Left(_) => write!(f, "NULL"),
                 Either::Right(data) => data.fmt(f),
@@ -294,6 +309,8 @@ impl From<Value> for SqlType {
             Value::Float32(_) => SqlType::Float32,
             Value::Float64(_) => SqlType::Float64,
             Value::Date(_) => SqlType::Date,
+            Value::Time(_) => SqlType::Time,
+            Value::Time64(_, precision) => SqlType::Time64(precision),
             Value::DateTime(_, _) => SqlType::DateTime(DateTimeType::DateTime32),
             Value::ChronoDateTime(_) => SqlType::DateTime(DateTimeType::DateTime32),
             Value::Nullable(d) => match d {
@@ -360,6 +377,14 @@ macro_rules! value_array_from {
             }
         )*
     };
+}
+
+impl From<chrono::Duration> for Value {
+    /// A `Time64(9)`: nanoseconds, or whole seconds past 292 years.
+    fn from(v: chrono::Duration) -> Value {
+        let precision = durations_precision(std::iter::once(v));
+        Value::Time64(duration_ticks(v, precision), precision)
+    }
 }
 
 impl From<AppDate> for Value {

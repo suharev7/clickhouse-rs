@@ -19,6 +19,7 @@ clickhouse-rs = "*"
 
 * Date
 * DateTime
+* Time, Time64(N)
 * Decimal(P, S)
 * Float32, Float64
 * String, FixedString(N)

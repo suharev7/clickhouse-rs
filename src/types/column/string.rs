@@ -103,7 +103,7 @@ fn make_array_of_array<W: ColumnWrapper, S: StringSource>(
     source: Vec<Vec<S>>,
 ) -> <W as ColumnWrapper>::Wrapper {
     let fake: Vec<String> = Vec::with_capacity(source.len());
-    let inner = Vec::column_from::<ArcColumnWrapper>(fake);
+    let inner = ColumnFrom::column_from::<ArcColumnWrapper>(fake);
     let sql_type = inner.sql_type();
 
     let mut data = ArrayColumnData {

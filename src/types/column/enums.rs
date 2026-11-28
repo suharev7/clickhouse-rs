@@ -214,7 +214,7 @@ impl ColumnFrom for Vec<Enum16> {
 impl ColumnFrom for Vec<Vec<Enum16>> {
     fn column_from<W: ColumnWrapper>(source: Self) -> W::Wrapper {
         let fake: Vec<Enum16> = Vec::with_capacity(source.len());
-        let inner = Vec::column_from::<ArcColumnWrapper>(fake);
+        let inner = ColumnFrom::column_from::<ArcColumnWrapper>(fake);
         let sql_type = inner.sql_type();
 
         let mut data = ArrayColumnData {
@@ -457,7 +457,7 @@ impl ColumnFrom for Vec<Enum8> {
 impl ColumnFrom for Vec<Vec<Enum8>> {
     fn column_from<W: ColumnWrapper>(source: Self) -> W::Wrapper {
         let fake: Vec<Enum8> = Vec::with_capacity(source.len());
-        let inner = Vec::column_from::<ArcColumnWrapper>(fake);
+        let inner = ColumnFrom::column_from::<ArcColumnWrapper>(fake);
         let sql_type = inner.sql_type();
 
         let mut data = ArrayColumnData {

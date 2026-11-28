@@ -48,6 +48,11 @@ pub trait ColumnData {
     fn get_low_cardinality_accessor(&self) -> Option<&dyn LowCardinalityAccessor> {
         None
     }
+
+    /// The element columns of a tuple column.
+    fn tuple_elements(&self) -> Option<&[ArcColumnData]> {
+        None
+    }
 }
 
 pub(crate) trait ColumnDataExt {

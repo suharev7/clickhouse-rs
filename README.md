@@ -25,6 +25,8 @@ clickhouse-rs = "*"
 * UInt8, UInt16, UInt32, UInt64, UInt128, Int8, Int16, Int32, Int64, Int128
 * Nullable(T)
 * Array(UInt/Int/Float/String/Date/DateTime)
+* Tuple(T1, T2, ...) and named tuples
+* Point, Ring, LineString, MultiLineString, Polygon, MultiPolygon, MultiPoint (read as their tuple and array forms)
 * SimpleAggregateFunction(F, T)
 * IPv4/IPv6
 * UUID

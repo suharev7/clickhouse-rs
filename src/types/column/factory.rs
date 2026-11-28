@@ -29,6 +29,7 @@ use crate::{
             numeric::VectorColumnData,
             simple_agg_func::SimpleAggregateFunctionColumnData,
             string::StringColumnData,
+            tuple::{self, parse_tuple_type, TupleColumnData},
             ArcColumnWrapper, BoxColumnWrapper, ColumnWrapper,
         },
         decimal::NoBits,
@@ -80,8 +81,23 @@ impl dyn ColumnData {
             "IPv4" => W::wrap(IpColumnData::<Ipv4>::load(reader, size)?),
             "IPv6" => W::wrap(IpColumnData::<Ipv6>::load(reader, size)?),
             "UUID" => W::wrap(IpColumnData::<Uuid>::load(reader, size)?),
+            // The geo types: a Point is a tuple of two Float64, the others arrays.
+            "Point" => W::wrap(TupleColumnData::load(
+                reader,
+                parse_tuple_type(tuple::POINT).unwrap(),
+                size,
+                tz,
+            )?),
+            "Ring" | "LineString" | "MultiPoint" => {
+                W::wrap(ArrayColumnData::load(reader, "Point", size, tz)?)
+            },
+            "Polygon" => W::wrap(ArrayColumnData::load(reader, "Ring", size, tz)?),
+            "MultiLineString" => W::wrap(ArrayColumnData::load(reader, "LineString", size, tz)?),
+            "MultiPolygon" => W::wrap(ArrayColumnData::load(reader, "Polygon", size, tz)?),
             _ => {
-                if let Some(inner_type) = parse_nullable_type(type_name) {
+                if let Some(elements) = parse_tuple_type(type_name) {
+                    W::wrap(TupleColumnData::load(reader, elements, size, tz)?)
+                } else if let Some(inner_type) = parse_nullable_type(type_name) {
                     W::wrap(NullableColumnData::load(reader, inner_type, size, tz)?)
                 } else if let Some(str_len) = parse_fixed_string(type_name) {
                     W::wrap(FixedStringColumnData::load(reader, size, str_len)?)
@@ -223,6 +239,25 @@ impl dyn ColumnData {
                 )?,
                 size: 0,
             }),
+            SqlType::Tuple(elements) if elements.is_empty() => {
+                return Err("a Tuple with no elements is not supported".into());
+            }
+            SqlType::Tuple(elements) => {
+                let mut columns = Vec::with_capacity(elements.len());
+                let mut names = Vec::with_capacity(elements.len());
+                for (name, element) in elements {
+                    columns.push(<dyn ColumnData>::from_type::<ArcColumnWrapper>(
+                        element.clone(),
+                        timezone,
+                        capacity,
+                    )?);
+                    names.push(name);
+                }
+                W::wrap(TupleColumnData {
+                    elements: columns,
+                    names,
+                })
+            }
             SqlType::LowCardinality(inner) => {
                 W::wrap(
                     LowCardinalityColumnData::empty(inner, timezone, capacity)?, // LowCardinalityColumnData {

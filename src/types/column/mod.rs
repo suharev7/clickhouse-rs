@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     marker,
     net::{Ipv4Addr, Ipv6Addr},
     ops,
@@ -8,8 +9,8 @@ use std::{
 use chrono_tz::Tz;
 
 use crate::{
-    binary::{Encoder, ReadEx},
-    errors::{Error, FromSqlError, Result},
+    binary::{protocol, ColumnReader, Encoder, ReadEx},
+    errors::{DriverError, Error, FromSqlError, Result},
     types::{
         column::{
             column_data::ArcColumnData,
@@ -39,20 +40,27 @@ mod concat;
 mod date;
 pub(crate) mod datetime64;
 mod decimal;
+pub(crate) mod dynamic;
 mod enums;
 mod factory;
 pub(crate) mod fixed_string;
+mod gather;
 mod ip;
 pub mod iter;
+pub(crate) mod json;
 mod list;
 mod low_cardinality;
 mod map;
+pub(crate) mod measure;
 mod nullable;
 mod numeric;
 mod simple_agg_func;
+mod sparse;
+mod state_prefix;
 mod string;
 mod string_pool;
 mod util;
+pub(crate) mod variant;
 
 /// Represents Clickhouse Column
 pub struct Column<K: ColumnType> {
@@ -177,11 +185,51 @@ impl<K: ColumnType> Column<K> {
 }
 
 impl<K: ColumnType> Column<K> {
-    pub(crate) fn read<R: ReadEx>(reader: &mut R, size: usize, tz: Tz) -> Result<Column<K>> {
+    pub(crate) fn read<R: ReadEx>(
+        reader: &mut R,
+        size: usize,
+        tz: Tz,
+        revision: u64,
+    ) -> Result<Column<K>> {
         let name = reader.read_string()?;
         let type_name = reader.read_string()?;
-        let data =
-            <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, &type_name, size, tz)?;
+        // Sparse columns come to clients of 54465 and later (other custom kinds
+        // only to later revisions than this client's).
+        let mut kinds = None;
+        if revision >= protocol::DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
+            let has_custom: u8 = reader.read_scalar()?;
+            if has_custom != 0 {
+                if revision < protocol::DBMS_MIN_REVISION_WITH_SPARSE_SERIALIZATION {
+                    return Err(Error::Driver(DriverError::Deserialize(
+                        format!("column `{name}` of {type_name} has a custom serialization").into(),
+                    )));
+                }
+                kinds = Some(sparse::Kinds::read(reader, &type_name)?);
+            }
+        }
+        // Strings come as their sizes, then their bytes, from 54492.
+        let mut reader = ColumnReader::new(
+            reader,
+            revision >= protocol::DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION,
+        );
+        // A Dynamic names its types in the prefix; the data is read by the
+        // type name that holds them.
+        let resolved = if size > 0 {
+            state_prefix::read_state_prefix(&mut reader, &type_name)?
+        } else {
+            Cow::Borrowed(type_name.as_str())
+        };
+        let type_name = &*resolved;
+        // No rows are no bytes of data, sparse or not.
+        let data = match &kinds {
+            Some(kinds) if size > 0 => sparse::load(&mut reader, type_name, size, tz, kinds)?,
+            _ => <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(
+                &mut reader,
+                type_name,
+                size,
+                tz,
+            )?,
+        };
         let column = Self {
             name,
             data,
@@ -205,11 +253,26 @@ impl<K: ColumnType> Column<K> {
         self.data.at(index)
     }
 
-    pub(crate) fn write(&self, encoder: &mut Encoder) {
+    pub(crate) fn write(&self, encoder: &mut Encoder, revision: u64) {
+        let sql_type = self.data.sql_type();
         encoder.string(&self.name);
-        encoder.string(self.data.sql_type().to_string().as_ref());
+        encoder.string(sql_type.to_string().as_ref());
+        if revision >= protocol::DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
+            encoder.write(0_u8); // no custom serialization
+        }
         let len = self.data.len();
+        if len > 0 {
+            let v1 = encoder.set_dynamic_v1(
+                revision < protocol::DBMS_MIN_REVISION_WITH_V2_DYNAMIC_AND_JSON_SERIALIZATION,
+            );
+            self.data.save_prefix(encoder);
+            encoder.set_dynamic_v1(v1);
+        }
+        let size_stream = encoder.set_string_size_stream(
+            revision >= protocol::DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION,
+        );
         self.data.save(encoder, 0, len);
+        encoder.set_string_size_stream(size_stream);
     }
 
     #[inline(always)]
@@ -234,7 +297,9 @@ impl<K: ColumnType> Column<K> {
         }
 
         match (dst_type.clone(), src_type.clone()) {
-            (SqlType::LowCardinality(inner), src_type) if src_type.is_inner_low_cardinality() => {
+            (SqlType::LowCardinality(inner), src_type)
+                if fits_low_cardinality(inner, &src_type, false) =>
+            {
                 let name = self.name().to_owned();
                 let tz = self.data.get_timezone().unwrap_or(Tz::Zulu);
                 let mut low_card_data = LowCardinalityColumnData::empty(inner, tz, self.len())?;
@@ -253,6 +318,76 @@ impl<K: ColumnType> Column<K> {
                 Ok(Column {
                     name,
                     data: Arc::new(low_card_data),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // For example Array(String) into Array(LowCardinality(String)): the
+            // elements are pushed one by one into a column of the target type.
+            (SqlType::Array(SqlType::LowCardinality(dictionary)), SqlType::Array(src_inner))
+                if fits_low_cardinality(dictionary, src_inner, true) =>
+            {
+                let name = self.name().to_owned();
+                let tz = self.data.get_timezone().unwrap_or(Tz::Zulu);
+                let mut data =
+                    <dyn ColumnData>::from_type::<BoxColumnWrapper>(dst_type, tz, self.len())?;
+                for i in 0..self.len() {
+                    data.push(self.at(i).into());
+                }
+                Ok(Column {
+                    name,
+                    data: Arc::from(data),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // JSON texts into a JSON column, which the server parses.
+            (SqlType::Json(name), SqlType::String) => {
+                let column_name = self.name().to_owned();
+                let data = json::JsonTextColumnData::from_column(&*self.data, name)?;
+                Ok(Column {
+                    name: column_name,
+                    data: Arc::new(data),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // A JSON of another type as it is: the server converts it.
+            (SqlType::Json(_), SqlType::Json(_)) => Ok(self),
+            // A column of one type (or a Nullable of one), a Variant, or a
+            // Dynamic of another limit into a Dynamic: the types of its rows
+            // are the Dynamic's.
+            (SqlType::Dynamic(limit), src_type)
+                if dynamic::takes(&src_type)
+                    || matches!(src_type, SqlType::Variant(_) | SqlType::Dynamic(_)) =>
+            {
+                let name = self.name().to_owned();
+                let tz = self.data.get_timezone().unwrap_or(Tz::Zulu);
+                let data = dynamic::cast_to_dynamic(&self.data, limit, tz)?;
+                Ok(Column {
+                    name,
+                    data,
+                    _marker: marker::PhantomData,
+                })
+            }
+            // A Variant into one with more alternatives: its rows as they are.
+            (SqlType::Variant(types), SqlType::Variant(_))
+                if variant::extends(&types, &src_type) =>
+            {
+                let name = self.name().to_owned();
+                let data = variant::cast_variant(&self.data, &types, Tz::Zulu)?;
+                Ok(Column {
+                    name,
+                    data,
+                    _marker: marker::PhantomData,
+                })
+            }
+            // A column of one of the alternatives, or a Nullable of one, into a
+            // Variant: each row goes into its alternative, NULL stays NULL.
+            (SqlType::Variant(types), src_type) if variant::takes(&types, &src_type) => {
+                let name = self.name().to_owned();
+                let tz = self.data.get_timezone().unwrap_or(Tz::Zulu);
+                let data = variant::cast_to_variant(&self.data, &types, tz)?;
+                Ok(Column {
+                    name,
+                    data,
                     _marker: marker::PhantomData,
                 })
             }
@@ -493,6 +628,30 @@ impl<K: ColumnType> Column<K> {
         self.data
             .get_internals(data as *mut D as *mut (), level, props)
     }
+}
+
+/// Whether values of type `src` can go into a `LowCardinality` column whose
+/// dictionary type is `dictionary` (`T` or `Nullable(T)`). NULLs need a
+/// nullable dictionary, and the dictionary needs a type it can index by value.
+/// `DateTime` dictionaries are converted to their wire form only for a
+/// top-level, non-nullable column, so they are refused elsewhere.
+fn fits_low_cardinality(dictionary: &SqlType, src: &SqlType, nested: bool) -> bool {
+    let (dictionary, src, nullable): (&SqlType, &SqlType, bool) = match (dictionary, src) {
+        (SqlType::Nullable(dictionary), SqlType::Nullable(src)) => (dictionary, src, true),
+        (SqlType::Nullable(dictionary), src) => (dictionary, src, true),
+        (_, SqlType::Nullable(_)) => return false,
+        (dictionary, src) => (dictionary, src, false),
+    };
+    if dictionary.is_datetime() && (nullable || nested) {
+        return false;
+    }
+    dictionary.is_inner_low_cardinality()
+        && (dictionary == src
+            || matches!(
+                (dictionary, src),
+                (SqlType::DateTime(_), SqlType::DateTime(_))
+                    | (SqlType::FixedString(_), SqlType::String)
+            ))
 }
 
 pub(crate) fn new_column<K: ColumnType>(

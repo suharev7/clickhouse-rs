@@ -49,6 +49,15 @@ impl MapColumnData {
 }
 
 impl ColumnData for MapColumnData {
+    fn save_prefix(&self, encoder: &mut Encoder) {
+        self.keys.save_prefix(encoder);
+        self.values.save_prefix(encoder);
+    }
+
+    fn map_parts(&self) -> Option<(&List<u64>, &ArcColumnData, &ArcColumnData)> {
+        Some((&self.offsets, &self.keys, &self.values))
+    }
+
     fn sql_type(&self) -> SqlType {
         SqlType::Map(self.keys.sql_type().into(), self.values.sql_type().into())
     }
@@ -290,10 +299,20 @@ mod test {
         let block = Block::<Simple>::new().column("vals", vec![source]);
 
         let mut encoder = Encoder::new();
-        block.write(&mut encoder, false);
+        block.write(
+            &mut encoder,
+            false,
+            crate::client_info::CLICK_HOUSE_REVISION,
+        );
 
         let mut reader = Cursor::new(encoder.get_buffer_ref());
-        let rblock = Block::load(&mut reader, *DEFAULT_TZ, false).unwrap();
+        let rblock = Block::load(
+            &mut reader,
+            *DEFAULT_TZ,
+            false,
+            crate::client_info::CLICK_HOUSE_REVISION,
+        )
+        .unwrap();
 
         assert_eq!(block, rblock);
     }

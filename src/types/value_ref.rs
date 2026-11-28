@@ -53,6 +53,9 @@ pub enum ValueRef<'a> {
         &'static SqlType,
         Arc<HashMap<ValueRef<'a>, ValueRef<'a>>>,
     ),
+    /// A JSON object: its paths (`a.b` for `{"a": {"b": ...}}`) with their
+    /// values, in the order of the paths.
+    Json(Arc<Vec<(&'a str, ValueRef<'a>)>>),
 }
 
 impl<'a> Hash for ValueRef<'a> {
@@ -112,6 +115,7 @@ impl<'a> PartialEq for ValueRef<'a> {
 
                 this_time == that_time
             }
+            (ValueRef::Json(a), ValueRef::Json(b)) => a == b,
             (ValueRef::Map(a1, a2, map1), ValueRef::Map(b1, b2, map2)) => {
                 if map1.len() != map2.len() || a1 != b1 || a2 != b2 {
                     return false;
@@ -198,6 +202,7 @@ impl<'a> fmt::Display for ValueRef<'a> {
                 let cells: Vec<String> = vs.iter().map(|v| format!("{}-{}", v.0, v.1)).collect();
                 write!(f, "[{}]", cells.join(", "))
             }
+            ValueRef::Json(paths) => f.write_str(&super::json_text::object_text(paths)),
         }
     }
 }
@@ -237,6 +242,7 @@ impl<'a> From<ValueRef<'a>> for SqlType {
                 SqlType::DateTime(DateTimeType::DateTime64(*precision, *tz))
             }
             ValueRef::Map(k, v, _) => SqlType::Map(k, v),
+            ValueRef::Json(_) => SqlType::Json("JSON".into()),
         }
     }
 }
@@ -320,6 +326,12 @@ impl<'a> From<ValueRef<'a>> for Value {
                 }
                 Value::Map(k, v, Arc::new(value_list))
             }
+            ValueRef::Json(paths) => Value::Json(Arc::new(
+                paths
+                    .iter()
+                    .map(|(path, value)| ((*path).to_owned(), Value::from(value.clone())))
+                    .collect(),
+            )),
         }
     }
 }
@@ -418,6 +430,12 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
                 }
                 ValueRef::Map(k, v, Arc::new(ref_map))
             }
+            Value::Json(paths) => ValueRef::Json(Arc::new(
+                paths
+                    .iter()
+                    .map(|(path, value)| (path.as_str(), ValueRef::from(value)))
+                    .collect(),
+            )),
         }
     }
 }

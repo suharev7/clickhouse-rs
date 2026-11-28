@@ -48,15 +48,20 @@ impl ColumnData for ArrayColumnData {
         SqlType::Array(inner_type.into())
     }
 
+    /// A range of rows as a block of them: the offsets counted from its first
+    /// row, and its elements only (a later chunk of an insert starts past 0).
     fn save(&self, encoder: &mut Encoder, start: usize, end: usize) {
-        let mut offset = 0_u64;
-
+        let base = if start == 0 {
+            0
+        } else {
+            self.offsets.at(start - 1)
+        };
+        let mut last = base;
         for i in start..end {
-            offset = self.offsets.at(i);
-            encoder.write(offset);
+            last = self.offsets.at(i);
+            encoder.write(last - base);
         }
-
-        self.inner.save(encoder, 0, offset as usize);
+        self.inner.save(encoder, base as usize, last as usize);
     }
 
     fn len(&self) -> usize {

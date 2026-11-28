@@ -174,9 +174,9 @@ impl ColumnData for StringColumnData {
     }
 
     fn save(&self, encoder: &mut Encoder, start: usize, end: usize) {
-        let strings = self.pool.strings();
-        for v in strings.skip(start).take(end - start) {
-            encoder.byte_string(v);
+        // By index: a range far into the column costs only its own length.
+        for index in start..end {
+            encoder.byte_string(self.pool.get(index));
         }
     }
 

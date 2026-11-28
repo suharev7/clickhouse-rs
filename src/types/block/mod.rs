@@ -446,8 +446,64 @@ fn text_cells<K: ColumnType>(data: &Column<K>) -> Vec<String> {
 
 #[cfg(test)]
 mod test {
+    use std::{collections::HashMap, io::Cursor};
+
     use super::*;
     use crate::{row, types::column::datetime64::DEFAULT_TZ};
+
+    #[test]
+    fn test_strings_at_both_layouts() {
+        // Strings alone and inside Nullable, Array and Map, before and from
+        // 54492, where they come as their sizes, then their bytes.
+        let maps: Vec<HashMap<String, u8>> = (0..3_u8)
+            .map(|i| (0..i).map(|k| ("k".repeat(usize::from(k)), k)).collect())
+            .collect();
+        let expected = Block::<Simple>::new()
+            .column("s", vec!["", "a", "bcd"])
+            .column("n", vec![None, Some("x"), Some("")])
+            .column("a", vec![vec!["p", "q"], vec![], vec!["", "r"]])
+            .column("m", maps);
+        let mut layouts = Vec::new();
+        for revision in [54491, 54492] {
+            let mut encoder = Encoder::new();
+            expected.write(&mut encoder, false, revision);
+            let bytes = encoder.get_buffer();
+            let mut cursor = Cursor::new(&bytes[..]);
+            let actual = Block::load(&mut cursor, Tz::UTC, false, revision).unwrap();
+            assert_eq!(actual, expected, "{revision}");
+            assert_eq!(cursor.position() as usize, bytes.len(), "{revision}");
+            layouts.push(bytes);
+        }
+        assert_ne!(layouts[0], layouts[1]);
+
+        // At 54492 nested strings are where each one ends, then their bytes,
+        // after the offsets of an array or the null map
+        // (`propagate_types_serialization_versions_to_nested_types`).
+        let mut array = Encoder::new();
+        for offset in [2_u64, 2, 4] {
+            array.write(offset);
+        }
+        for end in [1_u64, 2, 2, 3] {
+            array.write(end);
+        }
+        array.write_bytes(b"pqr");
+        let mut nullable = Encoder::new();
+        nullable.write_bytes(&[1, 0, 0]);
+        for end in [0_u64, 1, 1] {
+            nullable.write(end);
+        }
+        nullable.write_bytes(b"x");
+        let fixtures = [
+            (expected.get_column("a").unwrap(), array.get_buffer()),
+            (expected.get_column("n").unwrap(), nullable.get_buffer()),
+        ];
+        for (column, data) in fixtures {
+            let mut encoder = Encoder::new();
+            column.write(&mut encoder, 54492);
+            let bytes = encoder.get_buffer();
+            assert!(bytes.ends_with(&data), "{}: {bytes:?}", column.name());
+        }
+    }
 
     #[test]
     fn test_write_default() {

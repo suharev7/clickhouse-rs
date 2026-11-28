@@ -306,14 +306,14 @@ mod test {
 
     /// A ProfileEvents or Log packet: uvarint type, empty name, a block that
     /// is never compressed.
-    fn service_packet(kind: u64, compress: bool) -> Vec<u8> {
+    fn service_packet(kind: u64, compress: bool, revision: u64) -> Vec<u8> {
         let block = Block::new()
             .column("name", vec!["SelectedRows"])
             .column("value", vec![7_i64]);
         let mut encoder = Encoder::new();
         encoder.uvarint(kind);
         encoder.string("");
-        block.write(&mut encoder, compress, client_info::CLICK_HOUSE_REVISION);
+        block.write(&mut encoder, compress, revision);
         encoder.get_buffer()
     }
 
@@ -326,8 +326,8 @@ mod test {
                 revision,
                 compress: true,
             };
-            let mut bytes = service_packet(protocol::SERVER_PROFILE_EVENTS, compress);
-            bytes.extend(service_packet(protocol::SERVER_LOG, compress));
+            let mut bytes = service_packet(protocol::SERVER_PROFILE_EVENTS, compress, revision);
+            bytes.extend(service_packet(protocol::SERVER_LOG, compress, revision));
             bytes.push(protocol::SERVER_PONG as u8);
             let packet = Parser::new(Cursor::new(&bytes[..]), &info).parse_packet(revision);
             assert!(
@@ -342,7 +342,7 @@ mod test {
             revision: client_info::CLICK_HOUSE_REVISION,
             compress: false,
         };
-        let bytes = service_packet(protocol::SERVER_PROFILE_EVENTS, false);
+        let bytes = service_packet(protocol::SERVER_PROFILE_EVENTS, false, info.revision);
         let packet = Parser::new(Cursor::new(&bytes[..]), &info).parse_packet(info.revision);
         assert!(packet.unwrap_err().is_would_block());
     }

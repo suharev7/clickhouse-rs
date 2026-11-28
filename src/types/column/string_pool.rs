@@ -41,6 +41,32 @@ impl StringPool {
         }
     }
 
+    /// The strings of `chunk` that end at `ends`, one after another from the
+    /// start of the chunk; `None` when an end goes back or past the chunk.
+    pub(crate) fn from_chunk(chunk: Vec<u8>, ends: &[u64]) -> Option<StringPool> {
+        let mut pointers = Vec::with_capacity(ends.len());
+        let mut start = 0;
+        for &end in ends {
+            let end = usize::try_from(end).ok()?;
+            if end < start || end > chunk.len() {
+                return None;
+            }
+            pointers.push(StringPtr {
+                chunk: 0,
+                shift: start,
+                len: end - start,
+            });
+            start = end;
+        }
+        Some(StringPool {
+            position: chunk.len(),
+            chunks: vec![chunk],
+            pointers,
+            // Rows appended later get chunks of their own, sized for this many.
+            capacity: 1024,
+        })
+    }
+
     pub(crate) fn allocate(&mut self, size: usize) -> &mut [u8] {
         if self.free_space() < size || self.chunks.is_empty() {
             self.reserve(size);

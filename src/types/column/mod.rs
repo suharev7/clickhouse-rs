@@ -42,6 +42,7 @@ mod decimal;
 mod enums;
 mod factory;
 pub(crate) mod fixed_string;
+mod gather;
 mod ip;
 pub mod iter;
 mod list;
@@ -194,8 +195,7 @@ impl<K: ColumnType> Column<K> {
             if has_custom != 0 {
                 if revision < protocol::DBMS_MIN_REVISION_WITH_SPARSE_SERIALIZATION {
                     return Err(Error::Driver(DriverError::Deserialize(
-                        format!("column `{name}` of {type_name} has a custom serialization")
-                            .into(),
+                        format!("column `{name}` of {type_name} has a custom serialization").into(),
                     )));
                 }
                 kinds = Some(sparse::Kinds::read(reader, &type_name)?);

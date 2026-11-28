@@ -43,6 +43,10 @@ impl ArrayColumnData {
 }
 
 impl ColumnData for ArrayColumnData {
+    fn array_parts(&self) -> Option<(&List<u64>, &ArcColumnData)> {
+        Some((&self.offsets, &self.inner))
+    }
+
     fn sql_type(&self) -> SqlType {
         let inner_type = self.inner.sql_type();
         SqlType::Array(inner_type.into())

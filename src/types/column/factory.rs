@@ -268,7 +268,7 @@ fn parse_nullable_type(source: &str) -> Option<&str> {
     Some(inner_type)
 }
 
-fn parse_array_type(source: &str) -> Option<&str> {
+pub(crate) fn parse_array_type(source: &str) -> Option<&str> {
     if !source.starts_with("Array") {
         return None;
     }
@@ -277,7 +277,7 @@ fn parse_array_type(source: &str) -> Option<&str> {
     Some(inner_type)
 }
 
-fn parse_map_type(source: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     if !source.starts_with("Map") {
         return None;
     }
@@ -291,7 +291,7 @@ fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     Some((key, value))
 }
 
-fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
+pub(crate) fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
     if !source.starts_with("SimpleAggregateFunction(") || !source.ends_with(')') {
         return None;
     }

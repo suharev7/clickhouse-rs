@@ -49,6 +49,10 @@ impl MapColumnData {
 }
 
 impl ColumnData for MapColumnData {
+    fn map_parts(&self) -> Option<(&List<u64>, &ArcColumnData, &ArcColumnData)> {
+        Some((&self.offsets, &self.keys, &self.values))
+    }
+
     fn sql_type(&self) -> SqlType {
         SqlType::Map(self.keys.sql_type().into(), self.values.sql_type().into())
     }

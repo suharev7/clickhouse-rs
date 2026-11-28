@@ -47,6 +47,7 @@ pub(crate) mod fixed_string;
 mod gather;
 mod ip;
 pub mod iter;
+pub(crate) mod json;
 mod list;
 mod low_cardinality;
 mod map;
@@ -338,6 +339,18 @@ impl<K: ColumnType> Column<K> {
                     _marker: marker::PhantomData,
                 })
             }
+            // JSON texts into a JSON column, which the server parses.
+            (SqlType::Json(name), SqlType::String) => {
+                let column_name = self.name().to_owned();
+                let data = json::JsonTextColumnData::from_column(&*self.data, name)?;
+                Ok(Column {
+                    name: column_name,
+                    data: Arc::new(data),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // A JSON of another type as it is: the server converts it.
+            (SqlType::Json(_), SqlType::Json(_)) => Ok(self),
             // A column of one type (or a Nullable of one), a Variant, or a
             // Dynamic of another limit into a Dynamic: the types of its rows
             // are the Dynamic's.

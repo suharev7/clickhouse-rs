@@ -49,6 +49,7 @@ pub(crate) mod query_result;
 
 mod decimal;
 mod enums;
+mod json_text;
 mod options;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -354,6 +355,9 @@ pub enum SqlType {
     /// A value of any type, or NULL, with the limit of types of
     /// `Dynamic(max_types=N)`. Its column names the types of its values.
     Dynamic(Option<usize>),
+    /// An object of paths and their values, with the name of its type
+    /// (`JSON`, or `JSON(...)` with its typed paths and limits).
+    Json(String),
 }
 
 lazy_static! {
@@ -468,6 +472,7 @@ impl SqlType {
             }
             SqlType::Dynamic(None) => "Dynamic".into(),
             SqlType::Dynamic(Some(limit)) => format!("Dynamic(max_types={limit})").into(),
+            SqlType::Json(name) => name.into(),
         }
     }
 

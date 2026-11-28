@@ -23,6 +23,10 @@ use crate::{
             enums::{Enum16ColumnData, Enum8ColumnData},
             fixed_string::FixedStringColumnData,
             ip::{IpColumnData, Ipv4, Ipv6, Uuid},
+            json::{
+                parse_json_type, parse_resolved_json, JsonColumnData, JsonTextColumnData,
+                ResolvedJson,
+            },
             list::List,
             low_cardinality::LowCardinalityColumnData,
             map::MapColumnData,
@@ -83,7 +87,26 @@ impl dyn ColumnData {
             "IPv6" => W::wrap(IpColumnData::<Ipv6>::load(reader, size)?),
             "UUID" => W::wrap(IpColumnData::<Uuid>::load(reader, size)?),
             _ => {
-                if let Some((limit, variant)) = parse_resolved_dynamic(type_name) {
+                if let Some(json) = parse_resolved_json(type_name) {
+                    match json {
+                        ResolvedJson::Text { name } => {
+                            W::wrap(JsonTextColumnData::load(reader, name, size)?)
+                        }
+                        ResolvedJson::Paths {
+                            name,
+                            typed,
+                            dynamic,
+                        } => W::wrap(JsonColumnData::load(reader, name, typed, dynamic, size, tz)?),
+                    }
+                } else if parse_json_type(type_name).is_some() {
+                    // No rows: no prefix named its paths.
+                    if size > 0 {
+                        return Err(Error::Driver(DriverError::Deserialize(
+                            format!("rows of {type_name} without their paths").into(),
+                        )));
+                    }
+                    W::wrap(JsonColumnData::empty(type_name.to_owned(), tz)?)
+                } else if let Some((limit, variant)) = parse_resolved_dynamic(type_name) {
                     W::wrap(DynamicColumnData::load(reader, limit, variant, size, tz)?)
                 } else if let Some(limit) = parse_dynamic_type(type_name) {
                     // No rows: no prefix named its types.
@@ -243,6 +266,7 @@ impl dyn ColumnData {
             SqlType::Dynamic(limit) => {
                 W::wrap(DynamicColumnData::empty(limit, timezone, capacity)?)
             }
+            SqlType::Json(name) => W::wrap(JsonColumnData::empty(name, timezone)?),
             SqlType::LowCardinality(inner) => {
                 W::wrap(
                     LowCardinalityColumnData::empty(inner, timezone, capacity)?, // LowCardinalityColumnData {

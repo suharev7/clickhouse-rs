@@ -12,7 +12,7 @@ use crate::{
     types::{
         column::datetime64::to_datetime,
         value::{decode_ipv4, decode_ipv6},
-        Decimal, Enum16, Enum8, SqlType, ValueRef,
+        Decimal, Enum16, Enum8, SqlType, Value, ValueRef,
     },
 };
 
@@ -87,6 +87,13 @@ impl<'a> FromSql<'a> for Enum16 {
     }
 }
 
+/// Any value as it is, a JSON object as its paths and values.
+impl<'a> FromSql<'a> for Value {
+    fn from_sql(value: ValueRef<'a>) -> FromSqlResult<Self> {
+        Ok(Value::from(value))
+    }
+}
+
 impl<'a> FromSql<'a> for &'a str {
     fn from_sql(value: ValueRef<'a>) -> FromSqlResult<&'a str> {
         value.as_str()
@@ -100,7 +107,11 @@ impl<'a> FromSql<'a> for &'a [u8] {
 }
 
 impl<'a> FromSql<'a> for String {
+    /// A string, or the text of a JSON object.
     fn from_sql(value: ValueRef<'a>) -> FromSqlResult<Self> {
+        if let ValueRef::Json(paths) = &value {
+            return Ok(super::json_text::object_text(paths));
+        }
         value.as_str().map(str::to_string)
     }
 }
@@ -205,9 +216,13 @@ macro_rules! from_sql_vec_impl {
 }
 
 // The elements of an array of LowCardinality(T) are read as values of T.
+// Those of an array of JSON objects as strings are their texts.
 from_sql_vec_impl! {
     &'a str: SqlType::String | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| r.as_str(),
-    String: SqlType::String | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| r.as_string(),
+    String: SqlType::String | SqlType::Json(_) | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| match r {
+        ValueRef::Json(_) => String::from_sql(r),
+        r => r.as_string(),
+    },
     &'a [u8]: SqlType::String | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| r.as_bytes(),
     Vec<u8>: SqlType::String | SqlType::LowCardinality(SqlType::String | SqlType::FixedString(_)) => |r| r.as_bytes().map(<[u8]>::to_vec),
     NaiveDate: SqlType::Date | SqlType::LowCardinality(SqlType::Date) => |r| Ok(r.into()),

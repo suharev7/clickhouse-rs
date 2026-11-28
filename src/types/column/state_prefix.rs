@@ -25,6 +25,7 @@ use crate::{
             parse_array_type, parse_low_cardinality, parse_map_type, parse_nullable_type,
             parse_simple_agg_fun,
         },
+        column::json::{parse_json_type, read_json_prefix, JsonColumnData},
         column::variant::{name_order, parse_variant_type, BASIC_DISCRIMINATORS},
         SqlType,
     },
@@ -55,6 +56,9 @@ pub(crate) fn read_state_prefix<'a, R: ReadEx>(
         })?;
         let variant = read_variant_prefix(reader, variant)?;
         return Ok(Cow::Owned(resolved(limit, &variant)));
+    }
+    if parse_json_type(type_name).is_some() {
+        return Ok(Cow::Owned(read_json_prefix(reader, type_name)?));
     }
     let resolved = if let Some(inner) = parse_nullable_type(type_name) {
         format!("Nullable({})", read_state_prefix(reader, inner)?)
@@ -151,6 +155,12 @@ pub(crate) fn write_state_prefix(encoder: &mut Encoder, sql_type: &SqlType) {
         }
         // A Dynamic's types are in its data: by its type alone, it has none.
         SqlType::Dynamic(_) => super::dynamic::write_empty_structure(encoder),
+        // A JSON's paths are in its data: by its type alone, it has its typed ones.
+        SqlType::Json(name) => {
+            if let Ok(column) = JsonColumnData::empty(name.clone(), chrono_tz::Tz::UTC) {
+                super::column_data::ColumnData::save_prefix(&column, encoder);
+            }
+        }
         // The alternatives in the order the data of a Variant is written in.
         SqlType::Variant(types) => {
             encoder.write(BASIC_DISCRIMINATORS);

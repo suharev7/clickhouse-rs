@@ -113,6 +113,20 @@ fn put_param<K: ColumnType>(
     // A value no alternative of a Variant takes, at any depth, is an error,
     // not a panic.
     let sql_type = block.columns[col_index].sql_type();
+    // A JSON column takes objects, and one of texts texts too.
+    if matches!(sql_type, SqlType::Json(_)) {
+        let takes = match &value {
+            Value::Json(_) => true,
+            Value::String(_) => block.columns[col_index].data.json_parts().is_none(),
+            _ => false,
+        };
+        if !takes {
+            return Err(Error::FromSql(FromSqlError::InvalidType {
+                src: SqlType::from(value).to_string(),
+                dst: sql_type.to_string(),
+            }));
+        }
+    }
     if !variants_take(&sql_type, &value) {
         return Err(Error::FromSql(FromSqlError::InvalidType {
             src: SqlType::from(value).to_string(),

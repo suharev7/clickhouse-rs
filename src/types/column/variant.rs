@@ -46,7 +46,7 @@ pub(crate) type Alternatives = [(String, &'static SqlType)];
 
 /// Splits at the commas outside parentheses and quotes, as in
 /// `UInt8, Enum8('a,b' = 1), Map(String, UInt8)`.
-fn split_top_level(body: &str) -> Option<Vec<&str>> {
+pub(crate) fn split_top_level(body: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut depth = 0_usize;
     let mut quote: Option<char> = None;
@@ -85,7 +85,7 @@ fn split_top_level(body: &str) -> Option<Vec<&str>> {
 }
 
 /// The column behind `column`, copied first when it is shared.
-fn make_mut(column: &mut ArcColumnData) -> &mut (dyn ColumnData + Send + Sync) {
+pub(crate) fn make_mut(column: &mut ArcColumnData) -> &mut (dyn ColumnData + Send + Sync) {
     if Arc::get_mut(column).is_none() {
         *column = Arc::from(column.clone_instance());
     }

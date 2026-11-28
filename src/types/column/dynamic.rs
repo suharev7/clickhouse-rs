@@ -69,9 +69,10 @@ pub(crate) fn parse_resolved_dynamic(source: &str) -> Option<(Option<usize>, &st
     Some((limit, variant))
 }
 
-/// Whether a type name holds a Dynamic anywhere, resolved or not.
+/// Whether a type name may hold a Dynamic or a JSON, whose prefixes name
+/// the types of their data.
 pub(crate) fn has_dynamic(type_name: &str) -> bool {
-    type_name.contains("Dynamic")
+    type_name.contains("Dynamic") || type_name.contains("JSON")
 }
 
 fn resolved_name(limit: Option<usize>, types: &[String]) -> String {
@@ -96,9 +97,10 @@ pub(crate) fn resolved(limit: Option<usize>, variant: &str) -> String {
 
 /// The name the server gives a type whose Dynamics are resolved: each
 /// `Dynamic@N@Variant(...)` in it is `Dynamic(max_types=N)`, or `Dynamic`.
+/// A resolved JSON is the name of its type.
 /// Quoted names and values stay as they are.
 pub(crate) fn unresolved(type_name: &str) -> Cow<'_, str> {
-    if !type_name.contains("Dynamic@") {
+    if !type_name.contains("Dynamic@") && !type_name.contains("JSON@") {
         return Cow::Borrowed(type_name);
     }
     let mut name = String::with_capacity(type_name.len());
@@ -106,6 +108,11 @@ pub(crate) fn unresolved(type_name: &str) -> Cow<'_, str> {
     let mut quote = None;
     while let Some(c) = rest.chars().next() {
         if quote.is_none() {
+            if let Some((original, len)) = super::json::resolved_json_at(rest) {
+                name.push_str(&original);
+                rest = &rest[len..];
+                continue;
+            }
             if let Some(after) = rest.strip_prefix("Dynamic@") {
                 let Some((limit, variant)) = after.split_once('@') else {
                     return Cow::Borrowed(type_name);
@@ -136,7 +143,7 @@ pub(crate) fn unresolved(type_name: &str) -> Cow<'_, str> {
 }
 
 /// The end of `Name(...)` at the start of `text`, quoted parentheses aside.
-fn parenthesized_end(text: &str) -> Option<usize> {
+pub(crate) fn parenthesized_end(text: &str) -> Option<usize> {
     let mut depth = 0_usize;
     let mut quote = None;
     let mut escaped = false;
@@ -221,9 +228,12 @@ pub(crate) fn read_structure<R: ReadEx>(reader: &mut R, limit: Option<usize>) ->
         .and_then(|(_, variant)| parse_variant_type(variant))
         .map_or(0, |alternatives| alternatives.len());
     if alternatives != types.len() + 1
-        || types
-            .iter()
-            .any(|name| name.is_empty() || name == SHARED_VARIANT || name.contains("Dynamic@"))
+        || types.iter().any(|name| {
+            name.is_empty()
+                || name == SHARED_VARIANT
+                || name.contains("Dynamic@")
+                || name.contains("JSON@")
+        })
     {
         return Err(Error::Driver(DriverError::Deserialize(
             format!("a Dynamic column of the types {types:?}").into(),

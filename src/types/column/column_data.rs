@@ -76,6 +76,13 @@ pub trait ColumnData {
         None
     }
 
+    /// The typed and the dynamic paths of a JSON column, each in the order
+    /// of the paths.
+    #[allow(clippy::type_complexity)]
+    fn json_parts(&self) -> Option<(&[(String, ArcColumnData)], &[(String, ArcColumnData)])> {
+        None
+    }
+
     /// A Dynamic column as one of another limit of types.
     fn with_dynamic_limit(&self, _limit: Option<usize>) -> Option<ArcColumnData> {
         None

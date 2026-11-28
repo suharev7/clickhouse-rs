@@ -12,7 +12,7 @@ use crate::{
     types::{
         column::datetime64::to_datetime,
         value::{decode_ipv4, decode_ipv6},
-        Decimal, Enum16, Enum8, SqlType, ValueRef,
+        Decimal, Enum16, Enum8, Interval, SqlType, ValueRef,
     },
 };
 
@@ -49,6 +49,21 @@ impl<'a> FromSql<'a> for Decimal {
                 Err(Error::FromSql(FromSqlError::InvalidType {
                     src: from,
                     dst: "Decimal".into(),
+                }))
+            }
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for Interval {
+    fn from_sql(value: ValueRef<'a>) -> FromSqlResult<Self> {
+        match value {
+            ValueRef::Interval(count, kind) => Ok(Interval::new(count, kind)),
+            _ => {
+                let from = SqlType::from(value).to_string();
+                Err(Error::FromSql(FromSqlError::InvalidType {
+                    src: from,
+                    dst: "Interval".into(),
                 }))
             }
         }
@@ -210,6 +225,7 @@ from_sql_vec_impl! {
     &'a [u8]: SqlType::String => |r| r.as_bytes(),
     Vec<u8>: SqlType::String => |r| r.as_bytes().map(<[u8]>::to_vec),
     NaiveDate: SqlType::Date => |r| Ok(r.into()),
+    Interval: SqlType::Interval(_) | SqlType::LowCardinality(SqlType::Interval(_)) => Interval::from_sql,
     DateTime<Tz>: SqlType::DateTime(_) => |r| Ok(r.into()),
     Enum8: SqlType::Enum8(_) => |r| Ok(r.into()),
     Enum16: SqlType::Enum16(_) => |r| Ok(r.into())

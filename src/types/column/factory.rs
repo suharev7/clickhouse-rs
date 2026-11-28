@@ -21,6 +21,7 @@ use crate::{
             decimal::DecimalColumnData,
             enums::{Enum16ColumnData, Enum8ColumnData},
             fixed_string::FixedStringColumnData,
+            interval::IntervalColumnData,
             ip::{IpColumnData, Ipv4, Ipv6, Uuid},
             list::List,
             low_cardinality::LowCardinalityColumnData,
@@ -32,7 +33,7 @@ use crate::{
             ArcColumnWrapper, BoxColumnWrapper, ColumnWrapper,
         },
         decimal::NoBits,
-        DateTimeType, SimpleAggFunc,
+        DateTimeType, IntervalKind, SimpleAggFunc,
     },
     SqlType,
 };
@@ -81,7 +82,9 @@ impl dyn ColumnData {
             "IPv6" => W::wrap(IpColumnData::<Ipv6>::load(reader, size)?),
             "UUID" => W::wrap(IpColumnData::<Uuid>::load(reader, size)?),
             _ => {
-                if let Some(inner_type) = parse_nullable_type(type_name) {
+                if let Some(kind) = IntervalKind::from_type_name(type_name) {
+                    W::wrap(IntervalColumnData::load(reader, kind, size)?)
+                } else if let Some(inner_type) = parse_nullable_type(type_name) {
                     W::wrap(NullableColumnData::load(reader, inner_type, size, tz)?)
                 } else if let Some(str_len) = parse_fixed_string(type_name) {
                     W::wrap(FixedStringColumnData::load(reader, size, str_len)?)
@@ -144,6 +147,7 @@ impl dyn ColumnData {
             SqlType::Uuid => W::wrap(IpColumnData::<Uuid>::with_capacity(capacity)),
 
             SqlType::Date => W::wrap(DateColumnData::<u16>::with_capacity(capacity, timezone)),
+            SqlType::Interval(kind) => W::wrap(IntervalColumnData::with_capacity(kind, capacity)),
             SqlType::DateTime(DateTimeType::DateTime64(precision, timezone)) => W::wrap(
                 DateTime64ColumnData::with_capacity(capacity, precision, timezone),
             ),

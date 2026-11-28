@@ -14,6 +14,7 @@ pub use self::{
     decimal::Decimal,
     enums::{Enum16, Enum8},
     from_sql::{FromSql, FromSqlResult},
+    interval::{Interval, IntervalKind},
     options::Options,
     options::{SettingType, SettingValue},
     query::Query,
@@ -49,6 +50,7 @@ pub(crate) mod query_result;
 
 mod decimal;
 mod enums;
+mod interval;
 mod options;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -324,6 +326,8 @@ pub enum SqlType {
     Float32,
     Float64,
     Date,
+    /// A count of the unit, `IntervalSecond` and the like.
+    Interval(IntervalKind),
     DateTime(DateTimeType),
     Ipv4,
     Ipv6,
@@ -390,6 +394,7 @@ impl SqlType {
                 | SqlType::Int16
                 | SqlType::Int32
                 | SqlType::Int64
+                | SqlType::Interval(_)
         )
     }
 
@@ -412,6 +417,7 @@ impl SqlType {
             SqlType::Float32 => "Float32".into(),
             SqlType::Float64 => "Float64".into(),
             SqlType::Date => "Date".into(),
+            SqlType::Interval(kind) => format!("Interval{kind}").into(),
             SqlType::DateTime(DateTimeType::DateTime64(precision, tz)) => {
                 format!("DateTime64({precision}, '{tz:?}')").into()
             }

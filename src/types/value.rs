@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::types::{
     column::datetime64::{to_datetime, DEFAULT_TZ},
     decimal::{Decimal, NoBits},
-    DateConverter, DateTimeType, Enum16, Enum8, HasSqlType, SqlType,
+    DateConverter, DateTimeType, Enum16, Enum8, HasSqlType, Interval, IntervalKind, SqlType,
 };
 
 pub(crate) type AppDateTime = DateTime<Tz>;
@@ -40,6 +40,8 @@ pub enum Value {
     Float32(f32),
     Float64(f64),
     Date(u16),
+    /// A count of the unit.
+    Interval(i64, IntervalKind),
     DateTime(u32, Tz),
     DateTime64(i64, (u32, Tz)),
     ChronoDateTime(DateTime<Tz>),
@@ -73,6 +75,7 @@ impl Hash for Value {
             Self::UInt64(i) => i.hash(state),
             Self::UInt128(i) => i.hash(state),
             Self::Date(d) => d.hash(state),
+            Self::Interval(n, kind) => (n, kind).hash(state),
             Self::DateTime(t, _) => t.hash(state),
             Self::DateTime64(t, (prec_a, _)) => (*t, *prec_a).hash(state),
             _ => unimplemented!(),
@@ -100,6 +103,7 @@ impl PartialEq for Value {
             (Value::Float32(a), Value::Float32(b)) => *a == *b,
             (Value::Float64(a), Value::Float64(b)) => *a == *b,
             (Value::Date(a), Value::Date(b)) => *a == *b,
+            (Value::Interval(a, ka), Value::Interval(b, kb)) => a == b && ka == kb,
             (Value::DateTime(a, tz_a), Value::DateTime(b, tz_b)) => {
                 let time_a = tz_a.timestamp_opt(i64::from(*a), 0).unwrap();
                 let time_b = tz_b.timestamp_opt(i64::from(*b), 0).unwrap();
@@ -168,6 +172,7 @@ impl Value {
             SqlType::Float32 => Value::Float32(0.0),
             SqlType::Float64 => Value::Float64(0.0),
             SqlType::Date => 0_u16.to_date(*DEFAULT_TZ).into(),
+            SqlType::Interval(kind) => Value::Interval(0, kind),
             SqlType::DateTime(DateTimeType::DateTime64(_, _)) => {
                 Value::DateTime64(0, (1, *DEFAULT_TZ))
             }
@@ -239,6 +244,8 @@ impl fmt::Display for Value {
                     .unwrap();
                 fmt::Display::fmt(&date.format("%Y-%m-%d"), f)
             }
+            // As the server prints it, the count alone.
+            Value::Interval(n, _) => fmt::Display::fmt(n, f),
             Value::Nullable(v) => match v {
                 Either::Left(_) => write!(f, "NULL"),
                 Either::Right(data) => data.fmt(f),
@@ -294,6 +301,7 @@ impl From<Value> for SqlType {
             Value::Float32(_) => SqlType::Float32,
             Value::Float64(_) => SqlType::Float64,
             Value::Date(_) => SqlType::Date,
+            Value::Interval(_, kind) => SqlType::Interval(kind),
             Value::DateTime(_, _) => SqlType::DateTime(DateTimeType::DateTime32),
             Value::ChronoDateTime(_) => SqlType::DateTime(DateTimeType::DateTime32),
             Value::Nullable(d) => match d {
@@ -360,6 +368,12 @@ macro_rules! value_array_from {
             }
         )*
     };
+}
+
+impl From<Interval> for Value {
+    fn from(v: Interval) -> Value {
+        Value::Interval(v.count, v.kind)
+    }
 }
 
 impl From<AppDate> for Value {

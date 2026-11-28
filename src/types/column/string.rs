@@ -5,7 +5,7 @@ use either::Either;
 
 use crate::{
     binary::{Encoder, ReadEx},
-    errors::Result,
+    errors::{DriverError, Error, Result},
     types::{
         column::{
             array::ArrayColumnData, column_data::LowCardinalityAccessor, list::List,
@@ -36,13 +36,95 @@ impl StringColumnData {
     }
 
     pub(crate) fn load<T: ReadEx>(reader: &mut T, size: usize) -> Result<Self> {
-        let mut data = Self::with_capacity(size);
-
-        for _ in 0..size {
-            reader.read_str_into_buffer(&mut data.pool)?;
+        if reader.string_size_stream() {
+            return Self::load_with_size_stream(reader, size);
         }
+        // Each string after its length, into one buffer grown as they come.
+        let mut chunk = Vec::new();
+        let mut ends = Vec::with_capacity(size.min(1 << 20));
+        for _ in 0..size {
+            reader.read_str_onto(&mut chunk)?;
+            ends.push(chunk.len() as u64);
+        }
+        Ok(Self {
+            pool: pool_from(chunk, &ends)?,
+        })
+    }
 
-        Ok(data)
+    /// Where each row ends, counted from the first one, then the bytes of
+    /// all the rows (`SerializationString::serializeBinaryBulkWithSizeStream`
+    /// over the network): one buffer of their exact length.
+    fn load_with_size_stream<T: ReadEx>(reader: &mut T, size: usize) -> Result<Self> {
+        // Grown as the offsets arrive past a million rows: the count is the
+        // server's word.
+        let mut ends = Vec::with_capacity(size.min(1 << 20));
+        let mut last = 0_u64;
+        for _ in 0..size {
+            let end: u64 = reader.read_scalar()?;
+            if end < last {
+                return Err(Error::Driver(DriverError::Deserialize(
+                    format!("string offsets go back from {last} to {end}").into(),
+                )));
+            }
+            ends.push(end);
+            last = end;
+        }
+        let total = usize::try_from(last).map_err(|_| Error::Driver(DriverError::Overflow))?;
+        let chunk = read_in_parts(reader, total)?;
+        Ok(Self {
+            pool: pool_from(chunk, &ends)?,
+        })
+    }
+}
+
+fn pool_from(chunk: Vec<u8>, ends: &[u64]) -> Result<StringPool> {
+    StringPool::from_chunk(chunk, ends).ok_or_else(|| {
+        Error::Driver(DriverError::Deserialize(
+            "string offsets past their bytes".into(),
+        ))
+    })
+}
+
+/// `len` bytes, in parts of at most a MiB as they arrive, so that a corrupt
+/// length cannot allocate memory the data never fills.
+fn read_in_parts<T: ReadEx>(reader: &mut T, len: usize) -> Result<Vec<u8>> {
+    if len > isize::MAX as usize {
+        return Err(Error::Driver(DriverError::Overflow));
+    }
+    let mut bytes = Vec::new();
+    while bytes.len() < len {
+        let start = bytes.len();
+        bytes.resize(start + (len - start).min(1 << 20), 0);
+        reader.read_bytes(&mut bytes[start..])?;
+    }
+    Ok(bytes)
+}
+
+/// Writes `rows` strings in the layout `encoder` is set to: each after its
+/// length, or where each ends and then all their bytes. Each string is
+/// taken once: the table of ends is reserved first and filled in behind the
+/// bytes.
+fn save_strings<I, S>(encoder: &mut Encoder, rows: usize, strings: I)
+where
+    I: Iterator<Item = S>,
+    S: AsRef<[u8]>,
+{
+    if !encoder.string_size_stream() {
+        for s in strings {
+            encoder.byte_string(s);
+        }
+        return;
+    }
+    let buffer = encoder.buffer_mut();
+    let table = buffer.len();
+    buffer.resize(table + rows * 8, 0);
+    let mut end = 0_u64;
+    for (row, s) in strings.take(rows).enumerate() {
+        let bytes = s.as_ref();
+        end += bytes.len() as u64;
+        buffer.extend_from_slice(bytes);
+        let slot = table + row * 8;
+        buffer[slot..slot + 8].copy_from_slice(&end.to_le_bytes());
     }
 }
 
@@ -174,10 +256,12 @@ impl ColumnData for StringColumnData {
     }
 
     fn save(&self, encoder: &mut Encoder, start: usize, end: usize) {
-        let strings = self.pool.strings();
-        for v in strings.skip(start).take(end - start) {
-            encoder.byte_string(v);
-        }
+        // By index: a range far into the column costs only its own length.
+        save_strings(
+            encoder,
+            end - start,
+            (start..end).map(|index| self.pool.get(index)),
+        );
     }
 
     fn len(&self) -> usize {
@@ -228,10 +312,8 @@ impl<K: ColumnType> ColumnData for StringAdapter<K> {
     }
 
     fn save(&self, encoder: &mut Encoder, start: usize, end: usize) {
-        for index in start..end {
-            let buf: Vec<u8> = Vec::from_sql(self.column.at(index)).unwrap();
-            encoder.byte_string(buf);
-        }
+        let value = |index| -> Vec<u8> { Vec::from_sql(self.column.at(index)).unwrap() };
+        save_strings(encoder, end - start, (start..end).map(value));
     }
 
     fn len(&self) -> usize {
@@ -252,5 +334,86 @@ impl<K: ColumnType> ColumnData for StringAdapter<K> {
 
     fn get_timezone(&self) -> Option<Tz> {
         None
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::binary::ColumnReader;
+
+    fn texts(column: &StringColumnData) -> Vec<&[u8]> {
+        (0..column.len()).map(|row| column.pool.get(row)).collect()
+    }
+
+    #[test]
+    fn test_strings_with_a_size_stream() {
+        let column = StringColumnData {
+            pool: vec!["a", "", "bcd"].into(),
+        };
+
+        // Each string after its length.
+        let mut encoder = Encoder::new();
+        column.save(&mut encoder, 0, 3);
+        assert_eq!(encoder.get_buffer(), b"\x01a\x00\x03bcd");
+
+        // Where each one ends, then all the bytes.
+        let mut encoder = Encoder::new();
+        encoder.set_string_size_stream(true);
+        column.save(&mut encoder, 0, 3);
+        let bytes = encoder.get_buffer();
+        let mut expected = Encoder::new();
+        for end in [1_u64, 1, 4] {
+            expected.write(end);
+        }
+        expected.write_bytes(b"abcd");
+        assert_eq!(bytes, expected.get_buffer());
+
+        let mut cursor = Cursor::new(&bytes[..]);
+        let loaded = StringColumnData::load(&mut ColumnReader::new(&mut cursor, true), 3).unwrap();
+        assert_eq!(texts(&loaded), [&b"a"[..], b"", b"bcd"]);
+        assert_eq!(cursor.position() as usize, bytes.len());
+
+        // A range counts from its first row.
+        let mut encoder = Encoder::new();
+        encoder.set_string_size_stream(true);
+        column.save(&mut encoder, 1, 3);
+        let mut expected = Encoder::new();
+        expected.write(0_u64);
+        expected.write(3_u64);
+        expected.write_bytes(b"bcd");
+        assert_eq!(encoder.get_buffer(), expected.get_buffer());
+
+        // Offsets that go back are an error, and bytes not there yet wait.
+        let mut encoder = Encoder::new();
+        encoder.write(2_u64);
+        encoder.write(1_u64);
+        let bytes = encoder.get_buffer();
+        let mut cursor = Cursor::new(&bytes[..]);
+        let err = StringColumnData::load(&mut ColumnReader::new(&mut cursor, true), 2)
+            .err()
+            .expect("offsets that go back");
+        assert!(err.to_string().contains("go back"), "{err}");
+        let mut encoder = Encoder::new();
+        encoder.write(5_u64);
+        encoder.write_bytes(b"abc");
+        let bytes = encoder.get_buffer();
+        let mut cursor = Cursor::new(&bytes[..]);
+        let err = StringColumnData::load(&mut ColumnReader::new(&mut cursor, true), 1)
+            .err()
+            .expect("missing bytes");
+        assert!(err.is_would_block(), "{err}");
+    }
+
+    #[test]
+    fn test_from_chunk() {
+        let pool = StringPool::from_chunk(b"abcd".to_vec(), &[1, 1, 4]).unwrap();
+        let strings: Vec<&[u8]> = (0..pool.len()).map(|i| pool.get(i)).collect();
+        assert_eq!(strings, [&b"a"[..], b"", b"bcd"]);
+        // Ends that go back or past the bytes are no pool.
+        assert!(StringPool::from_chunk(b"abcd".to_vec(), &[2, 1]).is_none());
+        assert!(StringPool::from_chunk(b"abcd".to_vec(), &[5]).is_none());
     }
 }

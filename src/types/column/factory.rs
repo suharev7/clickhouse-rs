@@ -242,7 +242,7 @@ impl dyn ColumnData {
     }
 }
 
-fn parse_fixed_string(source: &str) -> Option<usize> {
+pub(super) fn parse_fixed_string(source: &str) -> Option<usize> {
     if !source.starts_with("FixedString") {
         return None;
     }
@@ -254,7 +254,7 @@ fn parse_fixed_string(source: &str) -> Option<usize> {
     }
 }
 
-fn parse_nullable_type(source: &str) -> Option<&str> {
+pub(super) fn parse_nullable_type(source: &str) -> Option<&str> {
     if !source.starts_with("Nullable") {
         return None;
     }
@@ -268,7 +268,7 @@ fn parse_nullable_type(source: &str) -> Option<&str> {
     Some(inner_type)
 }
 
-fn parse_array_type(source: &str) -> Option<&str> {
+pub(crate) fn parse_array_type(source: &str) -> Option<&str> {
     if !source.starts_with("Array") {
         return None;
     }
@@ -277,7 +277,7 @@ fn parse_array_type(source: &str) -> Option<&str> {
     Some(inner_type)
 }
 
-fn parse_map_type(source: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     if !source.starts_with("Map") {
         return None;
     }
@@ -291,7 +291,7 @@ fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     Some((key, value))
 }
 
-fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
+pub(crate) fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
     if !source.starts_with("SimpleAggregateFunction(") || !source.ends_with(')') {
         return None;
     }
@@ -310,7 +310,7 @@ fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
     Some((func, agg_type))
 }
 
-fn parse_decimal(source: &str) -> Option<(u8, u8, NoBits)> {
+pub(super) fn parse_decimal(source: &str) -> Option<(u8, u8, NoBits)> {
     if source.len() < 12 {
         return None;
     }
@@ -394,7 +394,7 @@ enum EnumSize {
     Enum16,
 }
 
-fn parse_enum8(input: &str) -> Option<Vec<(String, i8)>> {
+pub(super) fn parse_enum8(input: &str) -> Option<Vec<(String, i8)>> {
     match parse_enum(EnumSize::Enum8, input) {
         Some(result) => {
             let res: Vec<(String, i8)> = result
@@ -406,7 +406,7 @@ fn parse_enum8(input: &str) -> Option<Vec<(String, i8)>> {
         None => None,
     }
 }
-fn parse_enum16(input: &str) -> Option<Vec<(String, i16)>> {
+pub(super) fn parse_enum16(input: &str) -> Option<Vec<(String, i16)>> {
     parse_enum(EnumSize::Enum16, input)
 }
 
@@ -457,7 +457,7 @@ fn parse_enum(size: EnumSize, input: &str) -> Option<Vec<(String, i16)>> {
     }
 }
 
-fn parse_date_time(source: &str) -> Option<Option<String>> {
+pub(super) fn parse_date_time(source: &str) -> Option<Option<String>> {
     let word_syms = token('\\').with(any()).or(none_of("'".chars()));
     let word = token('\'')
         .with(many::<String, _, _>(word_syms))
@@ -481,7 +481,7 @@ fn parse_date_time(source: &str) -> Option<Option<String>> {
     }
 }
 
-fn parse_date_time64(source: &str) -> Option<(u32, Option<String>)> {
+pub(super) fn parse_date_time64(source: &str) -> Option<(u32, Option<String>)> {
     let integer = many1::<String, _, _>(digit()).and_then(|digits| {
         digits
             .parse::<u32>()
@@ -516,7 +516,7 @@ fn parse_date_time64(source: &str) -> Option<(u32, Option<String>)> {
     }
 }
 
-fn parse_low_cardinality(source: &str) -> Option<&str> {
+pub(super) fn parse_low_cardinality(source: &str) -> Option<&str> {
     if !source.starts_with("LowCardinality") {
         return None;
     }

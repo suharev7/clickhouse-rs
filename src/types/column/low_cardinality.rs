@@ -13,8 +13,8 @@ use crate::{
     },
 };
 
-const NEED_GLOBAL_DICTIONARY_BIT: u64 = 1u64 << 8;
-const HAS_ADDITIONAL_KEYS_BIT: u64 = 1u64 << 9;
+pub(super) const NEED_GLOBAL_DICTIONARY_BIT: u64 = 1u64 << 8;
+pub(super) const HAS_ADDITIONAL_KEYS_BIT: u64 = 1u64 << 9;
 const NEED_UPDATE_DICTIONARY_BIT: u64 = 1u64 << 10;
 
 const TUINT8: u64 = 0;
@@ -22,8 +22,8 @@ const TUINT16: u64 = 1;
 const TUINT32: u64 = 2;
 const TUINT64: u64 = 3;
 
-const LOW_CARDINALITY_VERSION: u64 = 1;
-const INDEX_TYPE_MASK: u64 = 0xff;
+pub(super) const LOW_CARDINALITY_VERSION: u64 = 1;
+pub(super) const INDEX_TYPE_MASK: u64 = 0xff;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum IndexType {
@@ -247,12 +247,17 @@ fn read_inner<R: ReadEx>(
     }
 
     let new_index_column: u64 = reader.read_scalar()?;
+    // The dictionary keeps the length before each string at every revision
+    // (`SerializationLowCardinality` uses its type's default serialization).
+    let size_stream = reader.set_string_size_stream(false);
     let inner = <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(
         reader,
         inner_type,
         new_index_column as usize,
         tz,
-    )?;
+    );
+    reader.set_string_size_stream(size_stream);
+    let inner = inner?;
 
     let keys_rows: u64 = reader.read_scalar()?;
     let keys = LowCardinalityIndex::load(reader, keys_rows as usize, index_type)?;
@@ -296,8 +301,11 @@ impl ColumnData for LowCardinalityColumnData {
         encoder.write(LOW_CARDINALITY_VERSION);
         encoder.write(self.index.get_flags());
 
+        // The dictionary, each string after its length at every revision.
         encoder.write(self.inner.len() as u64);
+        let size_stream = encoder.set_string_size_stream(false);
         self.inner.save(encoder, 0, self.inner.len());
+        encoder.set_string_size_stream(size_stream);
 
         encoder.write((end - start) as u64);
         self.index.save(encoder, start, end)

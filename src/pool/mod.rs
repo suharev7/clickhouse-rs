@@ -278,10 +278,12 @@ impl Pool {
 
 impl Drop for ClientHandle {
     fn drop(&mut self) {
-        if let (pool, Some(inner)) = (self.pool.take(), self.inner.take()) {
+        if let (pool, Some(mut inner)) = (self.pool.take(), self.inner.take()) {
             if !pool.is_some() {
                 return;
             }
+            // An idle connection keeps no buffer a large reply grew.
+            inner.release_buffers();
 
             let context = self.context.clone();
             let client = Self {

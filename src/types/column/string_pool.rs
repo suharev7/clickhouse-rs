@@ -17,25 +17,6 @@ pub(crate) struct StringPool {
     capacity: usize,
 }
 
-pub(crate) struct StringIter<'a> {
-    pool: &'a StringPool,
-    index: usize,
-}
-
-impl<'a> Iterator for StringIter<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.index < self.pool.len() {
-            let result = self.pool.get(self.index);
-            self.index += 1;
-            return Some(result);
-        }
-
-        None
-    }
-}
-
 impl<T> From<Vec<T>> for StringPool
 where
     T: AsRef<[u8]>,
@@ -58,6 +39,32 @@ impl StringPool {
             position: 0,
             capacity,
         }
+    }
+
+    /// The strings of `chunk` that end at `ends`, one after another from the
+    /// start of the chunk; `None` when an end goes back or past the chunk.
+    pub(crate) fn from_chunk(chunk: Vec<u8>, ends: &[u64]) -> Option<StringPool> {
+        let mut pointers = Vec::with_capacity(ends.len());
+        let mut start = 0;
+        for &end in ends {
+            let end = usize::try_from(end).ok()?;
+            if end < start || end > chunk.len() {
+                return None;
+            }
+            pointers.push(StringPtr {
+                chunk: 0,
+                shift: start,
+                len: end - start,
+            });
+            start = end;
+        }
+        Some(StringPool {
+            position: chunk.len(),
+            chunks: vec![chunk],
+            pointers,
+            // Rows appended later get chunks of their own, sized for this many.
+            capacity: 1024,
+        })
     }
 
     pub(crate) fn allocate(&mut self, size: usize) -> &mut [u8] {
@@ -126,13 +133,6 @@ impl StringPool {
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
         self.pointers.len()
-    }
-
-    pub(crate) fn strings(&self) -> StringIter {
-        StringIter {
-            pool: self,
-            index: 0,
-        }
     }
 }
 

@@ -230,7 +230,8 @@ impl ClickhouseTransport {
                 let pos = self.wr.position() as usize;
                 let buf = &self.wr.get_ref()[pos..];
 
-                trace!("writing; remaining={:?}", buf);
+                // The count only: the bytes hold the password and query parameters.
+                trace!("writing; remaining={} bytes", buf.len());
                 buf
             };
 
@@ -353,6 +354,10 @@ impl Stream for PacketStream {
                                     return Poll::Pending;
                                 }
 
+                                // No reply comes to a command that was not sent
+                                // (one that cannot be encoded, for instance): a
+                                // later poll ends the stream with the transport.
+                                self.state = PacketStreamState::Done;
                                 return Poll::Ready(Some(Err(e.into())));
                             }
                             Poll::Pending => return Poll::Pending,

@@ -5,8 +5,8 @@ use log::trace;
 use crate::{
     binary::{protocol, Encoder},
     client_info,
-    errors::Result,
-    types::{Context, Options, Query, SettingType, Simple},
+    errors::{Error, Result},
+    types::{query_param, Context, Options, Query, SettingType, Simple},
     Block,
 };
 
@@ -29,6 +29,9 @@ impl Cmd {
         encode_command(self)
     }
 }
+
+/// `BaseSettingsHelpers::Flags::CUSTOM`: a value that is not a setting.
+const SETTING_FLAG_CUSTOM: u64 = 0x02;
 
 #[derive(Debug, PartialOrd, PartialEq)]
 enum SettingsBinaryFormat {
@@ -151,8 +154,27 @@ fn encode_query(query: &Query, context: &Context) -> Result<Vec<u8>> {
 
     encoder.string(query.get_sql());
 
+    let params = query.get_params();
     if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_PARAMETERS {
+        // As writeQueryParameters: name, the CUSTOM flag, the quoted text.
+        for (name, value) in params {
+            // An empty name ends the list.
+            if name.is_empty() {
+                return Err(Error::Other("a query parameter needs a name".into()));
+            }
+            encoder.string(name);
+            encoder.uvarint(SETTING_FLAG_CUSTOM);
+            encoder.byte_string(query_param::quote(&query_param::param_text(value)));
+        }
         encoder.string(""); // end of the query parameters
+    } else if !params.is_empty() {
+        return Err(Error::Other(
+            format!(
+                "query parameters need protocol revision {}; the server speaks {revision}",
+                protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_PARAMETERS
+            )
+            .into(),
+        ));
     }
 
     Block::<Simple>::default().send_data(&mut encoder, options.compression, revision);
@@ -213,4 +235,35 @@ fn encode_union(first: &Cmd, second: &Cmd) -> Result<Vec<u8>> {
     let mut result = encode_command(first)?;
     result.extend((encode_command(second)?).iter());
     Ok(result)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_params_need_a_server_that_takes_them() {
+        let query = Query::new("SELECT {x:UInt8}").param("x", 1_u8);
+        let mut context = Context::default();
+        context.server_info.revision = 54429;
+        let err = encode_query(&query, &context).unwrap_err();
+        assert!(err.to_string().contains("revision 54459"), "{err}");
+        context.server_info.revision = 54459;
+        assert!(encode_query(&query, &context).is_ok());
+        // Without parameters, an older server is fine.
+        context.server_info.revision = 54429;
+        assert!(encode_query(&Query::new("SELECT 1"), &context).is_ok());
+
+        // An empty name would end the list early.
+        context.server_info.revision = 54459;
+        let nameless = Query::new("SELECT 1").param("", 1_u8);
+        assert!(encode_query(&nameless, &context).is_err());
+        // Debug shows the names, not the values.
+        let secret = Query::new("SELECT {p:String}").param("p", "hunter2");
+        let debug = format!("{secret:?}");
+        assert!(
+            debug.contains("\"p\"") && !debug.contains("hunter2"),
+            "{debug}"
+        );
+    }
 }

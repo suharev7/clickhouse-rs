@@ -45,6 +45,7 @@ mod cmd;
 
 mod date_converter;
 mod query;
+mod query_param;
 pub(crate) mod query_result;
 
 mod decimal;

@@ -56,8 +56,10 @@ pub(crate) struct Progress {
     pub rows: u64,
     pub bytes: u64,
     pub total_rows: u64,
+    pub total_bytes: u64,
     pub written_rows: u64,
     pub written_bytes: u64,
+    pub elapsed_ns: u64,
 }
 
 #[derive(Copy, Clone, Default, Debug, PartialEq)]
@@ -68,6 +70,8 @@ pub(crate) struct ProfileInfo {
     pub applied_limit: bool,
     pub rows_before_limit: u64,
     pub calculated_rows_before_limit: bool,
+    pub applied_aggregation: bool,
+    pub rows_before_aggregation: u64,
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -85,6 +89,10 @@ pub(crate) struct ServerInfo {
     pub timezone: Tz,
     pub display_name: String,
     pub patch_version: u64,
+    /// What the server sends and takes: chunked, notchunked, or either
+    /// with "_optional".
+    pub chunked_send: String,
+    pub chunked_recv: String,
 }
 
 impl fmt::Debug for ServerInfo {
@@ -119,6 +127,8 @@ impl Default for ServerInfo {
             timezone: *DEFAULT_TZ,
             display_name: "".into(),
             patch_version: 0,
+            chunked_send: "notchunked".into(),
+            chunked_recv: "notchunked".into(),
         }
     }
 }

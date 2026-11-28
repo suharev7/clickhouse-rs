@@ -33,6 +33,10 @@ impl SimpleAggregateFunctionColumnData {
 }
 
 impl ColumnData for SimpleAggregateFunctionColumnData {
+    fn simple_aggregate_inner(&self) -> Option<&ArcColumnData> {
+        Some(&self.inner)
+    }
+
     fn sql_type(&self) -> SqlType {
         let inner_type = self.inner.sql_type();
         SqlType::SimpleAggregateFunction(self.func, inner_type.into())

@@ -142,8 +142,17 @@ impl ColumnData for MapColumnData {
 
     fn cast_to(&self, _this: &ArcColumnData, target: &SqlType) -> Option<ArcColumnData> {
         if let SqlType::Map(key, value) = target {
-            let keys = self.keys.cast_to(&self.keys, key)?;
-            let values = self.values.cast_to(&self.values, value)?;
+            // A child of the target type already is kept, so that only the other
+            // one changes, as a Map(Date, Date) into Map(Date, Date32).
+            let cast = |child: &ArcColumnData, target: &SqlType| {
+                if child.sql_type() == *target {
+                    Some(child.clone())
+                } else {
+                    child.cast_to(child, target)
+                }
+            };
+            let keys = cast(&self.keys, key)?;
+            let values = cast(&self.values, value)?;
             Some(Arc::new(Self {
                 keys,
                 values,

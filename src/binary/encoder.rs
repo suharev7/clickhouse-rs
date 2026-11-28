@@ -51,4 +51,8 @@ impl Encoder {
     pub fn get_buffer_ref(&self) -> &[u8] {
         self.buffer.as_ref()
     }
+
+    pub(crate) fn buffer_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buffer
+    }
 }

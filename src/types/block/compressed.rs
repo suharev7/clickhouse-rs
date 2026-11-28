@@ -1,30 +1,18 @@
-use std::{
-    io,
-    io::Read,
-    mem,
-    os::raw::{c_char, c_int},
-};
+use std::{io, io::Read, mem};
 
-use byteorder::{LittleEndian, WriteBytesExt};
-use clickhouse_rs_cityhash_sys::{city_hash_128, UInt128};
-use lz4::liblz4::LZ4_decompress_safe;
-
-use crate::{
-    binary::ReadEx,
-    errors::{Error, Result},
-};
-
-const DBMS_MAX_COMPRESSED_SIZE: u32 = 0x4000_0000; // 1GB
+use crate::{binary::ReadEx, errors::Result, types::block::compression::decompress_frame};
 
 pub(crate) struct CompressedReader<'a, R> {
     reader: &'a mut R,
     cursor: io::Cursor<Vec<u8>>,
+    scratch: Vec<u8>,
 }
 
 pub(crate) fn make<R>(reader: &mut R) -> CompressedReader<R> {
     CompressedReader {
         reader,
         cursor: io::Cursor::new(Vec::new()),
+        scratch: Vec::new(),
     }
 }
 
@@ -40,10 +28,10 @@ where
 
     fn fill(&mut self) -> Result<()> {
         let cursor = mem::replace(&mut self.cursor, io::Cursor::new(Vec::new()));
-        let buffer = cursor.into_inner();
+        let mut buffer = cursor.into_inner();
 
-        let tmp = decompress_buffer(&mut self.reader, buffer)?;
-        self.cursor = io::Cursor::new(tmp);
+        decompress_frame(&mut self.reader, &mut self.scratch, &mut buffer)?;
+        self.cursor = io::Cursor::new(buffer);
         Ok(())
     }
 }
@@ -53,68 +41,17 @@ where
     R: Read + ReadEx,
 {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.is_empty() {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // A frame may decode to nothing; returning 0 here would read as the
+        // end of the input, so go on to the next frame.
+        while self.is_empty() {
             self.fill()?;
         }
 
         self.cursor.read(buf)
     }
-}
-
-fn decompress_buffer<R>(reader: &mut R, mut buffer: Vec<u8>) -> Result<Vec<u8>>
-where
-    R: ReadEx,
-{
-    let h = UInt128 {
-        lo: reader.read_scalar()?,
-        hi: reader.read_scalar()?,
-    };
-
-    let method: u8 = reader.read_scalar()?;
-    if method != 0x82 {
-        let message: String = format!("unsupported compression method {method}");
-        return Err(raise_error(message));
-    }
-
-    let compressed: u32 = reader.read_scalar()?;
-    let original: u32 = reader.read_scalar()?;
-
-    if compressed > DBMS_MAX_COMPRESSED_SIZE {
-        return Err(raise_error("compressed data too big".to_string()));
-    }
-
-    buffer.resize(compressed as usize, 0_u8);
-    {
-        let mut cursor = io::Cursor::new(&mut buffer);
-        cursor.write_u8(0x82)?;
-        cursor.write_u32::<LittleEndian>(compressed)?;
-        cursor.write_u32::<LittleEndian>(original)?;
-    }
-    reader.read_bytes(&mut buffer[9..])?;
-
-    if h != city_hash_128(&buffer) {
-        return Err(raise_error("data was corrupted".to_string()));
-    }
-
-    let data = vec![0_u8; original as usize];
-    let status = unsafe {
-        LZ4_decompress_safe(
-            (buffer.as_mut_ptr() as *const c_char).add(9),
-            data.as_ptr() as *mut c_char,
-            (compressed - 9) as c_int,
-            original as c_int,
-        )
-    };
-
-    if status < 0 {
-        return Err(raise_error("can't decompress data".to_string()));
-    }
-
-    Ok(data)
-}
-
-fn raise_error(message: String) -> Error {
-    message.into()
 }
 
 #[cfg(test)]
@@ -135,8 +72,24 @@ mod test {
         ];
 
         let mut cursor = io::Cursor::new(&source[..]);
-        let actual = decompress_buffer(&mut cursor, Vec::new()).unwrap();
-
+        let mut reader = make(&mut cursor);
+        let mut actual = vec![0_u8; expected.len()];
+        reader.read_exact(&mut actual).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_empty_frame_is_skipped() {
+        use crate::types::block::compression::{compress, Compression, DEFAULT_ZSTD_LEVEL};
+
+        let mut source = Vec::new();
+        compress(Compression::Zstd, DEFAULT_ZSTD_LEVEL, b"", &mut source).unwrap();
+        compress(Compression::Lz4, DEFAULT_ZSTD_LEVEL, b"abc", &mut source).unwrap();
+
+        let mut cursor = io::Cursor::new(&source[..]);
+        let mut reader = make(&mut cursor);
+        let mut actual = [0_u8; 3];
+        reader.read_exact(&mut actual).unwrap();
+        assert_eq!(&actual, b"abc");
     }
 }

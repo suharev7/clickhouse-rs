@@ -9,7 +9,7 @@ use lazy_static::lazy_static;
 use crate::{errors::ServerError, types::column::datetime64::DEFAULT_TZ};
 
 pub use self::{
-    block::{Block, RCons, RNil, Row, RowBuilder, Rows},
+    block::{Block, Compression, RCons, RNil, Row, RowBuilder, Rows},
     column::{Column, ColumnType, Complex, Simple},
     decimal::Decimal,
     enums::{Enum16, Enum8},

@@ -117,16 +117,18 @@ fn encode_query(query: &Query, context: &Context) -> Result<Vec<u8>> {
 
     encoder.uvarint(protocol::STATE_COMPLETE);
 
-    encoder.uvarint(if options.compression {
+    encoder.uvarint(if options.compression.is_enabled() {
         protocol::COMPRESS_ENABLE
     } else {
         protocol::COMPRESS_DISABLE
     });
 
-    let options = context.options.get()?;
-
     encoder.string(query.get_sql());
-    Block::<Simple>::default().send_data(&mut encoder, options.compression);
+    Block::<Simple>::default().send_data(
+        &mut encoder,
+        options.compression,
+        options.zstd_level(),
+    )?;
 
     Ok(encoder.get_buffer())
 }
@@ -158,7 +160,7 @@ fn serialize_settings(encoder: &mut Encoder, options: &Options, format: Settings
 fn encode_data(block: &Block, context: &Context) -> Result<Vec<u8>> {
     let mut encoder = Encoder::new();
     let options = context.options.get()?;
-    block.send_data(&mut encoder, options.compression);
+    block.send_data(&mut encoder, options.compression, options.zstd_level())?;
     Ok(encoder.get_buffer())
 }
 
@@ -166,4 +168,40 @@ fn encode_union(first: &Cmd, second: &Cmd) -> Result<Vec<u8>> {
     let mut result = encode_command(first)?;
     result.extend((encode_command(second)?).iter());
     Ok(result)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::types::{Compression, IntoOptions};
+
+    #[test]
+    fn test_send_data_uses_the_connection_zstd_level() {
+        let numbers: Vec<u64> = (0..100_000_u64).map(|i| i * i % 1000).collect();
+        let block = Block::new().column("n", numbers);
+        let mut raw = Encoder::new();
+        block.write(&mut raw, Compression::None).unwrap();
+        let raw = raw.get_buffer();
+        let reference = |level| zstd::bulk::compress(&raw, level).unwrap();
+        assert_ne!(
+            reference(1),
+            reference(9),
+            "the block must tell the levels apart"
+        );
+
+        for level in [1, 9] {
+            let options = Options::default()
+                .compression(Compression::Zstd)
+                .with_setting("network_zstd_compression_level", level as u64, true);
+            let context = Context {
+                options: options.into_options_src(),
+                ..Context::default()
+            };
+            let packet = encode_data(&block, &context).unwrap();
+            // CLIENT_DATA and the empty table name take a byte each; the block
+            // fits one frame: 16 bytes of checksum, a 9-byte header, the payload.
+            let payload = &packet[2 + 16 + 9..];
+            assert_eq!(payload, &reference(level)[..], "level {level}");
+        }
+    }
 }

@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use crate::errors::{Error, Result, UrlError};
+use crate::{
+    errors::{Error, Result, UrlError},
+    types::{block::DEFAULT_ZSTD_LEVEL, Compression},
+};
 use percent_encoding::percent_decode;
 use url::Url;
 
@@ -245,8 +248,8 @@ pub struct Options {
     /// Access password (defaults to `""`).
     pub(crate) password: String,
 
-    /// Enable compression (defaults to `false`).
-    pub(crate) compression: bool,
+    /// Compression of the data the client sends (defaults to `none`).
+    pub(crate) compression: Compression,
 
     /// Lower bound of opened connections for `Pool` (defaults to 10).
     pub(crate) pool_min: usize,
@@ -326,7 +329,7 @@ impl Default for Options {
             database: "default".into(),
             username: "default".into(),
             password: "".into(),
-            compression: false,
+            compression: Compression::None,
             pool_min: DEFAULT_MIN_CONNS,
             pool_max: DEFAULT_MAX_CONNS,
             nodelay: true,
@@ -383,6 +386,28 @@ impl Options {
         }
     }
 
+    /// The ZSTD level for data the client sends: the `network_zstd_compression_level`
+    /// setting when it holds a valid level (1 to 22), otherwise 3, the server's
+    /// default since ClickHouse 26.9. The setting also goes to the server, which
+    /// uses it for its own ZSTD replies.
+    pub(crate) fn zstd_level(&self) -> i32 {
+        let level = self
+            .settings
+            .get("network_zstd_compression_level")
+            .and_then(|setting| match &setting.value {
+                SettingType::String(value) => value.trim().parse::<i32>().ok(),
+                SettingType::UInt64(value) => i32::try_from(*value).ok(),
+                SettingType::Float64(value) if value.is_finite() && value.fract() == 0.0 => {
+                    Some(*value as i32)
+                }
+                SettingType::Float64(_) | SettingType::Bool(_) => None,
+            });
+        match level {
+            Some(level) if (1..=22).contains(&level) => level,
+            _ => DEFAULT_ZSTD_LEVEL,
+        }
+    }
+
     pub fn with_setting<V>(mut self, name: &str, value: V, is_important: bool) -> Self
     where
         V: Into<SettingType>,
@@ -413,12 +438,20 @@ impl Options {
         => password: &str
     }
 
-    /// Enable compression (defaults to `false`).
+    /// Enable LZ4 compression (compression defaults to `none`).
     pub fn with_compression(self) -> Self {
         Self {
-            compression: true,
+            compression: Compression::Lz4,
             ..self
         }
+    }
+
+    property! {
+        /// Compression of the data the client sends (defaults to `none`).
+        /// `none` turns compression off in both directions. With `Lz4` or `Zstd`
+        /// the server compresses its replies with the method of its own
+        /// `network_compression_method` setting, and the client reads either.
+        => compression: Compression
     }
 
     property! {
@@ -683,12 +716,8 @@ fn parse_opt_duration(source: &str) -> std::result::Result<Option<Duration>, ()>
     Ok(Some(duration))
 }
 
-fn parse_compression(source: &str) -> std::result::Result<bool, ()> {
-    match source {
-        "none" => Ok(false),
-        "lz4" => Ok(true),
-        _ => Err(()),
-    }
+fn parse_compression(source: &str) -> Result<Compression> {
+    Compression::from_str(source)
 }
 
 fn parse_hosts(source: &str) -> std::result::Result<Vec<Url>, ()> {
@@ -739,7 +768,7 @@ mod test {
                 keepalive: Some(Duration::from_secs(99)),
                 ping_timeout: Duration::from_millis(42),
                 connection_timeout: Duration::from_secs(10),
-                compression: true,
+                compression: Compression::Lz4,
                 secure: true,
                 skip_verify: true,
                 ..Options::default()
@@ -760,7 +789,7 @@ mod test {
                 keepalive: Some(Duration::from_secs(99)),
                 ping_timeout: Duration::from_millis(42),
                 connection_timeout: Duration::from_secs(10),
-                compression: true,
+                compression: Compression::Lz4,
                 ..Options::default()
             },
             from_url(url).unwrap(),
@@ -779,7 +808,7 @@ mod test {
                 keepalive: Some(Duration::from_secs(99)),
                 ping_timeout: Duration::from_millis(42),
                 connection_timeout: Duration::from_secs(10),
-                compression: true,
+                compression: Compression::Lz4,
                 ..Options::default()
             },
             from_url(url).unwrap(),
@@ -924,8 +953,36 @@ mod test {
 
     #[test]
     fn test_parse_compression() {
-        assert!(!parse_compression("none").unwrap());
-        assert!(parse_compression("lz4").unwrap());
+        assert_eq!(parse_compression("none").unwrap(), Compression::None);
+        assert_eq!(parse_compression("lz4").unwrap(), Compression::Lz4);
+        assert_eq!(parse_compression("zstd").unwrap(), Compression::Zstd);
         parse_compression("?").unwrap_err();
+
+        let options = from_url("tcp://localhost?compression=zstd").unwrap();
+        assert_eq!(options.compression, Compression::Zstd);
+        from_url("tcp://localhost?compression=brotli").unwrap_err();
+    }
+
+    #[test]
+    fn test_zstd_level() {
+        let level = |url: &str| from_url(url).unwrap().zstd_level();
+        assert_eq!(level("tcp://localhost?compression=zstd"), 3);
+        assert_eq!(
+            level("tcp://localhost?compression=zstd&network_zstd_compression_level=1"),
+            1
+        );
+        assert_eq!(level("tcp://localhost?network_zstd_compression_level=9"), 9);
+        assert_eq!(level("tcp://localhost?network_zstd_compression_level=0"), 3);
+        assert_eq!(level("tcp://localhost?network_zstd_compression_level=x"), 3);
+
+        let with = |value: SettingType| {
+            Options::default()
+                .with_setting("network_zstd_compression_level", value, true)
+                .zstd_level()
+        };
+        assert_eq!(with(SettingType::UInt64(5)), 5);
+        assert_eq!(with(SettingType::Float64(9.0)), 9);
+        assert_eq!(with(SettingType::Float64(2.5)), 3);
+        assert_eq!(with(SettingType::Bool(true)), 3);
     }
 }

@@ -38,9 +38,19 @@ schema://user:password@host[:port]/database?param1=value1&...&paramN=valueN
 
 parameters:
 
-- `compression` - Whether or not use compression (defaults to `none`). Possible choices:
+- `compression` - Compression of the data the client sends (defaults to `none`). Possible choices:
     * `none`
     * `lz4`
+    * `zstd`
+
+  With `lz4` or `zstd` the server compresses its replies too, using the method of its
+  `network_compression_method` setting (ZSTD by default since ClickHouse 26.11); the client
+  reads both. Add `network_compression_method=lz4` to the URL to ask for LZ4 replies.
+
+  `zstd` compresses at the level of the `network_zstd_compression_level` setting
+  (`network_zstd_compression_level=1` in the URL) when it is an integer from 1 to 22,
+  and at 3, the server default since ClickHouse 26.9, otherwise. The setting itself is sent
+  to the server unchanged.
 
 - `connection_timeout` - Timeout for connection (defaults to `500 ms`)
 - `query_timeout` - Timeout for queries (defaults to `180 sec`).

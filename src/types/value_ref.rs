@@ -17,7 +17,7 @@ use crate::{
         column::datetime64::to_datetime,
         decimal::Decimal,
         value::{decode_ipv4, decode_ipv6, AppDate, AppDateTime},
-        DateTimeType, Enum16, Enum8, SqlType, Value,
+        DateTimeType, Enum16, Enum8, Int256, SqlType, UInt256, Value,
     },
 };
 
@@ -29,11 +29,14 @@ pub enum ValueRef<'a> {
     UInt32(u32),
     UInt64(u64),
     UInt128(u128),
+    // The 256-bit integers are borrowed, so that a ValueRef stays 32 bytes.
+    UInt256(&'a UInt256),
     Int8(i8),
     Int16(i16),
     Int32(i32),
     Int64(i64),
     Int128(i128),
+    Int256(&'a Int256),
     String(&'a [u8]),
     Float32(f32),
     Float64(f64),
@@ -64,11 +67,13 @@ impl<'a> Hash for ValueRef<'a> {
             Self::Int32(i) => i.hash(state),
             Self::Int64(i) => i.hash(state),
             Self::Int128(i) => i.hash(state),
+            Self::Int256(i) => i.hash(state),
             Self::UInt8(i) => i.hash(state),
             Self::UInt16(i) => i.hash(state),
             Self::UInt32(i) => i.hash(state),
             Self::UInt64(i) => i.hash(state),
             Self::UInt128(i) => i.hash(state),
+            Self::UInt256(i) => i.hash(state),
             _ => unimplemented!(),
         }
     }
@@ -84,11 +89,13 @@ impl<'a> PartialEq for ValueRef<'a> {
             (ValueRef::UInt32(a), ValueRef::UInt32(b)) => *a == *b,
             (ValueRef::UInt64(a), ValueRef::UInt64(b)) => *a == *b,
             (ValueRef::UInt128(a), ValueRef::UInt128(b)) => *a == *b,
+            (ValueRef::UInt256(a), ValueRef::UInt256(b)) => *a == *b,
             (ValueRef::Int8(a), ValueRef::Int8(b)) => *a == *b,
             (ValueRef::Int16(a), ValueRef::Int16(b)) => *a == *b,
             (ValueRef::Int32(a), ValueRef::Int32(b)) => *a == *b,
             (ValueRef::Int64(a), ValueRef::Int64(b)) => *a == *b,
             (ValueRef::Int128(a), ValueRef::Int128(b)) => *a == *b,
+            (ValueRef::Int256(a), ValueRef::Int256(b)) => *a == *b,
             (ValueRef::String(a), ValueRef::String(b)) => *a == *b,
             (ValueRef::Float32(a), ValueRef::Float32(b)) => *a == *b,
             (ValueRef::Float64(a), ValueRef::Float64(b)) => *a == *b,
@@ -132,11 +139,13 @@ impl<'a> fmt::Display for ValueRef<'a> {
             ValueRef::UInt32(v) => fmt::Display::fmt(v, f),
             ValueRef::UInt64(v) => fmt::Display::fmt(v, f),
             ValueRef::UInt128(v) => fmt::Display::fmt(v, f),
+            ValueRef::UInt256(v) => fmt::Display::fmt(v, f),
             ValueRef::Int8(v) => fmt::Display::fmt(v, f),
             ValueRef::Int16(v) => fmt::Display::fmt(v, f),
             ValueRef::Int32(v) => fmt::Display::fmt(v, f),
             ValueRef::Int64(v) => fmt::Display::fmt(v, f),
             ValueRef::Int128(v) => fmt::Display::fmt(v, f),
+            ValueRef::Int256(v) => fmt::Display::fmt(v, f),
             ValueRef::String(v) => match str::from_utf8(v) {
                 Ok(s) => fmt::Display::fmt(s, f),
                 Err(_) => write!(f, "{:?}", *v),
@@ -211,11 +220,13 @@ impl<'a> From<ValueRef<'a>> for SqlType {
             ValueRef::UInt32(_) => SqlType::UInt32,
             ValueRef::UInt64(_) => SqlType::UInt64,
             ValueRef::UInt128(_) => SqlType::UInt128,
+            ValueRef::UInt256(_) => SqlType::UInt256,
             ValueRef::Int8(_) => SqlType::Int8,
             ValueRef::Int16(_) => SqlType::Int16,
             ValueRef::Int32(_) => SqlType::Int32,
             ValueRef::Int64(_) => SqlType::Int64,
             ValueRef::Int128(_) => SqlType::Int128,
+            ValueRef::Int256(_) => SqlType::Int256,
             ValueRef::String(_) => SqlType::String,
             ValueRef::Float32(_) => SqlType::Float32,
             ValueRef::Float64(_) => SqlType::Float64,
@@ -279,11 +290,13 @@ impl<'a> From<ValueRef<'a>> for Value {
             ValueRef::UInt32(v) => Value::UInt32(v),
             ValueRef::UInt64(v) => Value::UInt64(v),
             ValueRef::UInt128(v) => Value::UInt128(v),
+            ValueRef::UInt256(v) => Value::UInt256(*v),
             ValueRef::Int8(v) => Value::Int8(v),
             ValueRef::Int16(v) => Value::Int16(v),
             ValueRef::Int32(v) => Value::Int32(v),
             ValueRef::Int64(v) => Value::Int64(v),
             ValueRef::Int128(v) => Value::Int128(v),
+            ValueRef::Int256(v) => Value::Int256(*v),
             ValueRef::String(v) => Value::String(Arc::new(v.into())),
             ValueRef::Float32(v) => Value::Float32(v),
             ValueRef::Float64(v) => Value::Float64(v),
@@ -367,6 +380,33 @@ from_number! {
     f64: Float64
 }
 
+macro_rules! from_wide_number {
+    ( $($t:ty: $k:ident),* ) => {
+        $(
+            impl<'a> From<&'a $t> for ValueRef<'a> {
+                fn from(v: &'a $t) -> ValueRef<'a> {
+                    ValueRef::$k(v)
+                }
+            }
+
+            impl<'a> From<ValueRef<'a>> for $t {
+                fn from(value: ValueRef<'a>) -> Self {
+                    if let ValueRef::$k(v) = value {
+                        return *v;
+                    }
+                    let from = format!("{}", SqlType::from(value.clone()));
+                    panic!("Can't convert ValueRef::{} into {}.", from, stringify!($t))
+                }
+            }
+        )*
+    };
+}
+
+from_wide_number! {
+    UInt256: UInt256,
+    Int256: Int256
+}
+
 impl<'a> From<&'a Value> for ValueRef<'a> {
     fn from(value: &'a Value) -> ValueRef<'a> {
         match value {
@@ -376,11 +416,13 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
             Value::UInt32(v) => ValueRef::UInt32(*v),
             Value::UInt64(v) => ValueRef::UInt64(*v),
             Value::UInt128(v) => ValueRef::UInt128(*v),
+            Value::UInt256(v) => ValueRef::UInt256(v),
             Value::Int8(v) => ValueRef::Int8(*v),
             Value::Int16(v) => ValueRef::Int16(*v),
             Value::Int32(v) => ValueRef::Int32(*v),
             Value::Int64(v) => ValueRef::Int64(*v),
             Value::Int128(v) => ValueRef::Int128(*v),
+            Value::Int256(v) => ValueRef::Int256(v),
             Value::String(v) => ValueRef::String(v),
             Value::Float32(v) => ValueRef::Float32(*v),
             Value::Float64(v) => ValueRef::Float64(*v),

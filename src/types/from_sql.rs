@@ -12,7 +12,7 @@ use crate::{
     types::{
         column::datetime64::to_datetime,
         value::{decode_ipv4, decode_ipv6},
-        Decimal, Enum16, Enum8, SqlType, ValueRef,
+        Decimal, Enum16, Enum8, Int256, SqlType, UInt256, ValueRef,
     },
 };
 
@@ -54,6 +54,29 @@ impl<'a> FromSql<'a> for Decimal {
         }
     }
 }
+
+macro_rules! from_sql_wide_impl {
+    ( $( $t:ident ),* ) => {
+        $(
+            impl<'a> FromSql<'a> for $t {
+                fn from_sql(value: ValueRef<'a>) -> FromSqlResult<Self> {
+                    match value {
+                        ValueRef::$t(v) => Ok(*v),
+                        _ => {
+                            let from = SqlType::from(value).to_string();
+                            Err(Error::FromSql(FromSqlError::InvalidType {
+                                src: from,
+                                dst: stringify!($t).into(),
+                            }))
+                        }
+                    }
+                }
+            }
+        )*
+    };
+}
+
+from_sql_wide_impl! { Int256, UInt256 }
 
 impl<'a> FromSql<'a> for Enum8 {
     fn from_sql(value: ValueRef<'a>) -> FromSqlResult<Self> {
@@ -263,11 +286,13 @@ from_sql_vec_impl! {
     i32: Int32,
     i64: Int64,
     i128: Int128,
+    Int256: Int256,
 
     u16: UInt16,
     u32: UInt32,
     u64: UInt64,
     u128: UInt128,
+    UInt256: UInt256,
 
     f32: Float32,
     f64: Float64

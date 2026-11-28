@@ -444,8 +444,43 @@ fn text_cells<K: ColumnType>(data: &Column<K>) -> Vec<String> {
 
 #[cfg(test)]
 mod test {
+    use std::{collections::HashMap, io::Cursor};
+
     use super::*;
     use crate::{row, types::column::datetime64::DEFAULT_TZ};
+
+    #[test]
+    fn test_chunks_of_arrays_and_maps_are_written_as_their_rows() {
+        // An insert writes a large block chunk by chunk; each chunk is a
+        // block of its rows, arrays and maps too.
+        let rows = 7_u8;
+        let arrays: Vec<Vec<u8>> = (0..rows).map(|i| (0..i % 3).collect()).collect();
+        let strings: Vec<Vec<String>> = (0..rows)
+            .map(|i| (0..i % 4).map(|j| format!("{i}.{j}")).collect())
+            .collect();
+        let maps: Vec<HashMap<String, u8>> = (0..rows)
+            .map(|i| (0..i % 2 + 1).map(|k| (format!("k{k}"), i)).collect())
+            .collect();
+        let block = Block::<Simple>::new()
+            .column("a", arrays.clone())
+            .column("s", strings.clone())
+            .column("m", maps.clone());
+        let mut start = 0_usize;
+        for chunk in block.chunks(3) {
+            let end = start + chunk.row_count();
+            let mut encoder = Encoder::new();
+            chunk.write(&mut encoder, false);
+            let bytes = encoder.get_buffer();
+            let read = Block::load(&mut Cursor::new(&bytes[..]), Tz::UTC, false).unwrap();
+            let expected = Block::<Simple>::new()
+                .column("a", arrays[start..end].to_vec())
+                .column("s", strings[start..end].to_vec())
+                .column("m", maps[start..end].to_vec());
+            assert_eq!(read, expected, "rows {start}..{end}");
+            start = end;
+        }
+        assert_eq!(start, usize::from(rows));
+    }
 
     #[test]
     fn test_write_default() {

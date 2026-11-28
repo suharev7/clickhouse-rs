@@ -2,9 +2,16 @@ use crate::binary::Encoder;
 
 pub static CLIENT_NAME: &str = "Rust SQLDriver";
 
-pub const CLICK_HOUSE_REVISION: u64 = 54429; // DBMS_MIN_REVISION_WITH_SETTINGS_SERIALIZED_AS_STRINGS
+pub const CLICK_HOUSE_REVISION: u64 = 54459; // DBMS_MIN_PROTOCOL_VERSION_WITH_PARAMETERS
 pub const CLICK_HOUSE_DBMSVERSION_MAJOR: u64 = 1;
 pub const CLICK_HOUSE_DBMSVERSION_MINOR: u64 = 1;
+
+/// The revision both sides speak: the server answers in the format of the
+/// revision the client announced, and the client uses no more than the server
+/// knows.
+pub(crate) fn negotiated(server_revision: u64) -> u64 {
+    server_revision.min(CLICK_HOUSE_REVISION)
+}
 
 pub fn write(encoder: &mut Encoder) {
     encoder.string(CLIENT_NAME);

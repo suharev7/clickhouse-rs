@@ -8,8 +8,8 @@ use std::{
 use chrono_tz::Tz;
 
 use crate::{
-    binary::{Encoder, ReadEx},
-    errors::{Error, FromSqlError, Result},
+    binary::{protocol, Encoder, ReadEx},
+    errors::{DriverError, Error, FromSqlError, Result},
     types::{
         column::{
             column_data::ArcColumnData,
@@ -177,9 +177,24 @@ impl<K: ColumnType> Column<K> {
 }
 
 impl<K: ColumnType> Column<K> {
-    pub(crate) fn read<R: ReadEx>(reader: &mut R, size: usize, tz: Tz) -> Result<Column<K>> {
+    pub(crate) fn read<R: ReadEx>(
+        reader: &mut R,
+        size: usize,
+        tz: Tz,
+        revision: u64,
+    ) -> Result<Column<K>> {
         let name = reader.read_string()?;
         let type_name = reader.read_string()?;
+        // Sparse and the other custom kinds are sent only to clients of later
+        // revisions; this one gets the plain format, flagged as such.
+        if revision >= protocol::DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
+            let has_custom: u8 = reader.read_scalar()?;
+            if has_custom != 0 {
+                return Err(Error::Driver(DriverError::Deserialize(
+                    format!("column `{name}` of {type_name} has a custom serialization").into(),
+                )));
+            }
+        }
         let data =
             <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, &type_name, size, tz)?;
         let column = Self {
@@ -205,9 +220,12 @@ impl<K: ColumnType> Column<K> {
         self.data.at(index)
     }
 
-    pub(crate) fn write(&self, encoder: &mut Encoder) {
+    pub(crate) fn write(&self, encoder: &mut Encoder, revision: u64) {
         encoder.string(&self.name);
         encoder.string(self.data.sql_type().to_string().as_ref());
+        if revision >= protocol::DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
+            encoder.write(0_u8); // no custom serialization
+        }
         let len = self.data.len();
         self.data.save(encoder, 0, len);
     }

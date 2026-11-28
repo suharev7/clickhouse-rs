@@ -120,6 +120,7 @@ use futures_util::{
 use log::{info, warn};
 
 use crate::{
+    binary::protocol,
     connecting_stream::ConnectingStream,
     errors::{DriverError, Error, Result},
     io::ClickhouseTransport,
@@ -327,8 +328,16 @@ impl ClientHandle {
             }
         }
 
-        self.inner = h;
-        self.context.server_info = info.unwrap();
+        let server_info = info.unwrap();
+        // A server that knows the addendum waits for it before anything else.
+        let revision = client_info::negotiated(server_info.revision);
+        self.inner = match h {
+            Some(inner) if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_ADDENDUM => {
+                Some(inner.send_only(Cmd::Addendum).await?)
+            }
+            h => h,
+        };
+        self.context.server_info = server_info;
         Ok(())
     }
 

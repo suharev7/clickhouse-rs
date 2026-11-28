@@ -57,6 +57,7 @@ mod state_prefix;
 mod string;
 mod string_pool;
 mod util;
+pub(crate) mod variant;
 
 /// Represents Clickhouse Column
 pub struct Column<K: ColumnType> {
@@ -323,6 +324,30 @@ impl<K: ColumnType> Column<K> {
                 Ok(Column {
                     name,
                     data: Arc::from(data),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // A Variant into one with more alternatives: its rows as they are.
+            (SqlType::Variant(types), SqlType::Variant(_))
+                if variant::extends(&types, &src_type) =>
+            {
+                let name = self.name().to_owned();
+                let data = variant::cast_variant(&self.data, &types, Tz::Zulu)?;
+                Ok(Column {
+                    name,
+                    data,
+                    _marker: marker::PhantomData,
+                })
+            }
+            // A column of one of the alternatives, or a Nullable of one, into a
+            // Variant: each row goes into its alternative, NULL stays NULL.
+            (SqlType::Variant(types), src_type) if variant::takes(&types, &src_type) => {
+                let name = self.name().to_owned();
+                let tz = self.data.get_timezone().unwrap_or(Tz::Zulu);
+                let data = variant::cast_to_variant(&self.data, &types, tz)?;
+                Ok(Column {
+                    name,
+                    data,
                     _marker: marker::PhantomData,
                 })
             }

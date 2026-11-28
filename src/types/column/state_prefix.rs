@@ -5,8 +5,10 @@
 //! Composite types (`Array`, `Nullable`, `Map`, `SimpleAggregateFunction`)
 //! have no prefix of their own and pass the phase on to their inner types, so
 //! for `Array(LowCardinality(String))` the `LowCardinality` prefix comes before
-//! the array offsets. Of the types this crate reads, only `LowCardinality` has
-//! a prefix: the key serialization version, an `UInt64` equal to 1.
+//! the array offsets. Of the types this crate reads, `LowCardinality` has a
+//! prefix, the key serialization version (an `UInt64` equal to 1), and
+//! `Variant` the discriminators' mode (0, one per row) before those of its
+//! alternatives.
 
 use std::borrow::Cow;
 
@@ -18,6 +20,7 @@ use crate::{
             parse_array_type, parse_low_cardinality, parse_map_type, parse_nullable_type,
             parse_simple_agg_fun,
         },
+        column::variant::{name_order, parse_variant_type, BASIC_DISCRIMINATORS},
         SqlType,
     },
 };
@@ -43,6 +46,16 @@ pub(crate) fn read_state_prefix<R: ReadEx>(reader: &mut R, type_name: &str) -> R
         read_state_prefix(reader, values)?;
     } else if let Some((_, inner)) = parse_simple_agg_fun(type_name) {
         read_state_prefix(reader, inner)?;
+    } else if let Some(types) = parse_variant_type(type_name) {
+        let mode: u64 = reader.read_scalar()?;
+        if mode != BASIC_DISCRIMINATORS {
+            return Err(Error::Driver(DriverError::Deserialize(
+                format!("Variant discriminators of mode {mode} are not supported").into(),
+            )));
+        }
+        for variant in types {
+            read_state_prefix(reader, variant)?;
+        }
     }
     Ok(())
 }
@@ -57,6 +70,13 @@ pub(crate) fn write_state_prefix(encoder: &mut Encoder, sql_type: &SqlType) {
         SqlType::Map(keys, values) => {
             write_state_prefix(encoder, keys);
             write_state_prefix(encoder, values);
+        }
+        // The alternatives in the order the data of a Variant is written in.
+        SqlType::Variant(types) => {
+            encoder.write(BASIC_DISCRIMINATORS);
+            for index in name_order(types) {
+                write_state_prefix(encoder, types[index].1);
+            }
         }
         _ => {}
     }

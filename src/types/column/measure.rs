@@ -27,11 +27,11 @@ use crate::{
             },
             gather::nullable_inner,
             low_cardinality::{
-                HAS_ADDITIONAL_KEYS_BIT, INDEX_TYPE_MASK,
-                NEED_GLOBAL_DICTIONARY_BIT,
+                HAS_ADDITIONAL_KEYS_BIT, INDEX_TYPE_MASK, NEED_GLOBAL_DICTIONARY_BIT,
             },
             sparse::{Kinds, END_OF_GRANULE},
             state_prefix::read_state_prefix,
+            variant::{parse_variant_type, NULL_DISCRIMINATOR},
         },
         decimal::NoBits,
     },
@@ -88,6 +88,10 @@ enum Scanned {
     SparseGroups(usize),
     Indexes(usize),
     Offsets(usize),
+    /// The rows of each alternative of a Variant: `Scan::value` of
+    /// `Alternative(rows, index)`, once `Alternatives(rows)` is there.
+    Alternatives(usize),
+    Alternative(usize, usize),
 }
 
 /// The scans of a column, by where they start and what they go over.
@@ -392,6 +396,16 @@ fn data(
     if is_string(type_name) {
         return strings(bytes, pos, rows, size_stream, scans);
     }
+    // A discriminator per row, then the rows of each alternative.
+    if let Some(types) = parse_variant_type(type_name) {
+        let end = fixed(bytes, pos, rows, 1)?;
+        let counts = alternative_rows(&bytes[pos..end], pos, types.len(), scans)?;
+        let mut pos = end;
+        for (variant, count) in types.into_iter().zip(counts) {
+            pos = data(bytes, pos, variant, count, size_stream, scans)?;
+        }
+        return Ok(pos);
+    }
     if let Some(inner) = parse_nullable_type(type_name) {
         let pos = fixed(bytes, pos, rows, 1)?;
         return data(bytes, pos, inner, rows, size_stream, scans);
@@ -412,6 +426,44 @@ fn data(
         return low_cardinality(bytes, pos, inner, rows, scans);
     }
     Err(Stop::Unknown)
+}
+
+/// How many rows of each of `alternatives` the discriminators at `pos` hold,
+/// counted once.
+fn alternative_rows(
+    discriminators: &[u8],
+    pos: usize,
+    alternatives: usize,
+    scans: &mut Scans,
+) -> std::result::Result<Vec<usize>, Stop> {
+    let rows = discriminators.len();
+    if scans.contains_key(&(pos, Scanned::Alternatives(rows))) {
+        return Ok((0..alternatives)
+            .map(|index| {
+                scans
+                    .get(&(pos, Scanned::Alternative(rows, index)))
+                    .map_or(0, |scan| scan.value as usize)
+            })
+            .collect());
+    }
+    let mut counts = vec![0_usize; alternatives];
+    for &discriminator in discriminators {
+        if discriminator == NULL_DISCRIMINATOR {
+            continue;
+        }
+        match counts.get_mut(usize::from(discriminator)) {
+            Some(count) => *count += 1,
+            // One past the types is the reader's error to report.
+            None => return Err(Stop::Unknown),
+        }
+    }
+    for (index, &count) in counts.iter().enumerate() {
+        let mut scan = Scan::at(pos);
+        scan.value = count as u64;
+        scans.insert((pos, Scanned::Alternative(rows, index)), scan);
+    }
+    scans.insert((pos, Scanned::Alternatives(rows)), Scan::at(pos));
+    Ok(counts)
 }
 
 /// Whether the time zone a type names, if it names one, is one the reader
@@ -558,7 +610,14 @@ fn low_cardinality(bytes: &[u8], pos: usize, inner: &str, rows: usize, scans: &m
     };
     let dictionary_end = need(bytes, flags_end, 8)?;
     let dictionary = usize::try_from(u64_at(bytes, flags_end)).map_err(|_| Stop::Unknown)?;
-    let pos = data(bytes, dictionary_end, dictionary_type, dictionary, false, scans)?;
+    let pos = data(
+        bytes,
+        dictionary_end,
+        dictionary_type,
+        dictionary,
+        false,
+        scans,
+    )?;
     let keys_end = need(bytes, pos, 8)?;
     let keys = usize::try_from(u64_at(bytes, pos)).map_err(|_| Stop::Unknown)?;
     fixed(bytes, keys_end, keys, width)

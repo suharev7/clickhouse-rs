@@ -29,6 +29,7 @@ use crate::{
             numeric::VectorColumnData,
             simple_agg_func::SimpleAggregateFunctionColumnData,
             string::StringColumnData,
+            variant::{parse_variant_type, VariantColumnData},
             ArcColumnWrapper, BoxColumnWrapper, ColumnWrapper,
         },
         decimal::NoBits,
@@ -81,7 +82,9 @@ impl dyn ColumnData {
             "IPv6" => W::wrap(IpColumnData::<Ipv6>::load(reader, size)?),
             "UUID" => W::wrap(IpColumnData::<Uuid>::load(reader, size)?),
             _ => {
-                if let Some(inner_type) = parse_nullable_type(type_name) {
+                if let Some(types) = parse_variant_type(type_name) {
+                    W::wrap(VariantColumnData::load(reader, types, size, tz)?)
+                } else if let Some(inner_type) = parse_nullable_type(type_name) {
                     W::wrap(NullableColumnData::load(reader, inner_type, size, tz)?)
                 } else if let Some(str_len) = parse_fixed_string(type_name) {
                     W::wrap(FixedStringColumnData::load(reader, size, str_len)?)
@@ -223,6 +226,9 @@ impl dyn ColumnData {
                 )?,
                 size: 0,
             }),
+            SqlType::Variant(types) => {
+                W::wrap(VariantColumnData::empty(&types, timezone, capacity)?)
+            }
             SqlType::LowCardinality(inner) => {
                 W::wrap(
                     LowCardinalityColumnData::empty(inner, timezone, capacity)?, // LowCardinalityColumnData {

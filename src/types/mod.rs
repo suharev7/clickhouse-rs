@@ -346,6 +346,11 @@ pub enum SqlType {
     Enum16(Vec<(String, i16)>),
     SimpleAggregateFunction(SimpleAggFunc, &'static SqlType),
     Map(&'static SqlType, &'static SqlType),
+    /// A value of one of the types, or NULL. Each alternative has its name as
+    /// the server writes it (a `DateTime('UTC')` is read as a `DateTime`), and
+    /// the Variant is named and written in the order of
+    /// those names, as the server reads it.
+    Variant(Vec<(String, &'static SqlType)>),
 }
 
 lazy_static! {
@@ -451,6 +456,13 @@ impl SqlType {
                 format!("Enum16({})", a.join(",")).into()
             }
             SqlType::Map(k, v) => format!("Map({}, {})", &k, &v).into(),
+            // In the order of the names, which the server reads it in.
+            SqlType::Variant(alternatives) => {
+                let mut names: Vec<&str> =
+                    alternatives.iter().map(|(name, _)| name.as_str()).collect();
+                names.sort_unstable();
+                format!("Variant({})", names.join(", ")).into()
+            }
         }
     }
 

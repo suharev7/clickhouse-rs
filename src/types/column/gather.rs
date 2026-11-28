@@ -15,6 +15,7 @@ use crate::{
             column_data::{ArcColumnData, ColumnData},
             factory::{parse_array_type, parse_map_type, parse_simple_agg_fun},
             list::List,
+            variant::{parse_variant_type, NULL_DISCRIMINATOR},
             ArcColumnWrapper, BoxColumnWrapper,
         },
         SqlType, Value,
@@ -114,6 +115,31 @@ fn write_picks(
         write_picks(&**keys, &entries, key_type, tz, encoder)?;
         return write_picks(&**map_values, &entries, value_type, tz, encoder);
     }
+    // The discriminators of the picks, then the picked rows of each
+    // alternative; the default is NULL.
+    if let (Some((discriminators, offsets, variants)), Some(types)) =
+        (values.variant_parts(), parse_variant_type(type_name))
+    {
+        if variants.len() == types.len() {
+            let mut picked = vec![Vec::new(); variants.len()];
+            for pick in picks {
+                let discriminator = pick.map_or(NULL_DISCRIMINATOR, |index| discriminators[index]);
+                encoder.write(discriminator);
+                if let (Some(index), Some(rows)) =
+                    (pick, picked.get_mut(usize::from(discriminator)))
+                {
+                    rows.push(Some(offsets[*index]));
+                }
+            }
+            // No rows of an alternative are no bytes of it.
+            for ((variant, variant_type), rows) in variants.iter().zip(types).zip(&picked) {
+                if !rows.is_empty() {
+                    write_picks(&**variant, rows, variant_type, tz, encoder)?;
+                }
+            }
+            return Ok(());
+        }
+    }
     // The values of the aggregate function's type.
     if let (Some(inner), Some((_, inner_type))) = (
         values.simple_aggregate_inner(),
@@ -171,6 +197,7 @@ fn is_flat(sql_type: &SqlType) -> bool {
             | SqlType::Map(..)
             | SqlType::LowCardinality(_)
             | SqlType::SimpleAggregateFunction(..)
+            | SqlType::Variant(_)
     )
 }
 

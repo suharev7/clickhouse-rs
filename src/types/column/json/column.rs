@@ -6,7 +6,7 @@ use std::{collections::HashSet, io, sync::Arc};
 use chrono_tz::Tz;
 use either::Either;
 
-use super::{bad, parse_json_type, VERSION_V1, VERSION_V2};
+use super::{bad, parse_json_type, shared::read_shared, VERSION_V1, VERSION_V2};
 use crate::{
     binary::{Encoder, ReadEx},
     errors::{Error, Result},
@@ -61,20 +61,18 @@ impl JsonColumnData {
                 .collect::<Result<Vec<_>>>()
         };
         let typed = load(typed)?;
-        let dynamic = load(dynamic)?;
-        // The shared data: the end of each row's paths past the limit, all 0
-        // when there are none, and no strings after them then.
-        let mut shared = false;
-        for _ in 0..size {
-            let end: u64 = reader.read_scalar()?;
-            shared |= end != 0;
-        }
-        if shared {
-            return Err(bad(
-                "values of a JSON column past its limit of dynamic paths (its shared data) \
-                 are not supported"
-                    .into(),
-            ));
+        let mut dynamic = load(dynamic)?;
+        // The paths past the limit become dynamic paths of their own.
+        for (path, column) in read_shared(reader, size, tz)? {
+            let typed_too = typed.iter().any(|(name, _)| *name == path);
+            match dynamic.binary_search_by(|(name, _)| name.as_str().cmp(&path)) {
+                Err(index) if !typed_too => dynamic.insert(index, (path, column)),
+                _ => {
+                    return Err(bad(format!(
+                        "the shared JSON path {path} is not shared only"
+                    )))
+                }
+            }
         }
         Ok(JsonColumnData {
             name,
@@ -303,23 +301,49 @@ mod test {
     }
 
     #[test]
-    fn test_paths_past_the_limit_are_an_error() {
+    fn test_paths_past_the_limit_are_dynamic_paths() {
+        // Two rows: {"a": 1}, then {"a": "x", "b": [] of Array(String)}, all
+        // in the shared data.
+        let mut one = vec![0x0A_u8];
+        one.extend(1_i64.to_le_bytes());
         let mut encoder = Encoder::new();
-        // One row of one shared path.
         encoder.write(1_u64);
-        encoder.string("a");
-        encoder.string("\x0a\x01");
+        encoder.write(3_u64);
+        for path in ["a", "a", "b"] {
+            encoder.string(path);
+        }
+        encoder.byte_string(&one);
+        encoder.byte_string([0x15, 1, b'x']);
+        encoder.byte_string([0x1E, 0x15, 0]);
+        let input = encoder.get_buffer();
+        let mut cursor = Cursor::new(&input[..]);
+        let column =
+            JsonColumnData::load(&mut cursor, "JSON".into(), vec![], vec![], 2, Tz::UTC).unwrap();
+        assert_eq!(cursor.position() as usize, input.len());
+        let texts: Vec<String> = (0..2).map(|row| column.at(row).to_string()).collect();
+        assert_eq!(texts, [r#"{"a":1}"#, r#"{"a":"x","b":[]}"#]);
+        let paths: Vec<&str> = column
+            .dynamic
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert_eq!(paths, ["a", "b"]);
+
+        // Ends that go back are an error.
+        let mut encoder = Encoder::new();
+        encoder.write(2_u64);
+        encoder.write(1_u64);
         let input = encoder.get_buffer();
         let err = JsonColumnData::load(
             &mut Cursor::new(&input[..]),
             "JSON".into(),
             vec![],
             vec![],
-            1,
+            2,
             Tz::UTC,
         )
         .err()
-        .expect("a shared path");
+        .expect("ends that go back");
         assert!(err.to_string().contains("shared data"), "{err}");
     }
 

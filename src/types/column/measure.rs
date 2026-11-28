@@ -27,7 +27,7 @@ use crate::{
                 parse_nullable_type, parse_simple_agg_fun,
             },
             gather::nullable_inner,
-            json::{parse_json_type, parse_resolved_json, ResolvedJson},
+            json::{parse_json_type, parse_resolved_json, ResolvedJson, MAX_SHARED_ENTRIES},
             low_cardinality::{
                 HAS_ADDITIONAL_KEYS_BIT, INDEX_TYPE_MASK, NEED_GLOBAL_DICTIONARY_BIT,
             },
@@ -409,12 +409,22 @@ fn data(
                 for (_, path_type) in typed.iter().chain(&dynamic) {
                     pos = data(bytes, pos, path_type, rows, size_stream, scans)?;
                 }
-                // The shared data: the reader takes only empty arrays.
+                // The shared data: the end of each row's paths past the limit,
+                // then their paths and values, strings after their lengths at
+                // every revision.
+                // Ends that go back or past the reader's limit are its to report.
                 let end = fixed(bytes, pos, rows, 8)?;
-                if (pos..end).step_by(8).any(|at| u64_at(bytes, at) != 0) {
-                    return Err(Stop::Unknown);
+                let mut entries = 0;
+                for at in (pos..end).step_by(8) {
+                    let next = u64_at(bytes, at);
+                    if next < entries || next > MAX_SHARED_ENTRIES {
+                        return Err(Stop::Unknown);
+                    }
+                    entries = next;
                 }
-                Ok(end)
+                let entries = usize::try_from(entries).map_err(|_| Stop::Unknown)?;
+                let pos = strings(bytes, end, entries, false, scans)?;
+                strings(bytes, pos, entries, false, scans)
             }
         };
     }
@@ -479,11 +489,9 @@ fn alternatives(
     let counts = alternative_rows(&bytes[pos..end], pos, types.len(), scans)?;
     let mut pos = end;
     for (variant, count) in types.into_iter().zip(counts) {
-        // The reader refuses the values past a Dynamic's limit.
+        // The values past a Dynamic's limit are strings of their types and
+        // values.
         let variant = if dynamic && variant == SHARED_VARIANT {
-            if count > 0 {
-                return Err(Stop::Unknown);
-            }
             "String"
         } else {
             variant

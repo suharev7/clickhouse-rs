@@ -335,6 +335,91 @@ impl VariantColumnData {
         Ok(self.variants.len() - 1)
     }
 
+    /// The index of the alternative named `name`.
+    pub(crate) fn alternative_of_name(&self, name: &str) -> Option<usize> {
+        self.alternatives()
+            .iter()
+            .position(|(alternative, _)| alternative == name)
+    }
+
+    /// The rows of alternative `index`.
+    pub(crate) fn alternative_rows(&self, index: usize) -> usize {
+        self.variants[index].len()
+    }
+
+    /// This Variant with the rows of alternative `shared`, strings that
+    /// `decode` reads as typed values, in new alternatives of their types:
+    /// NULL, or a value of the alternative of its name. The other
+    /// alternatives keep their columns and rows as they are.
+    pub(crate) fn spread<F>(mut self, shared: usize, tz: Tz, mut decode: F) -> Result<Self>
+    where
+        F: FnMut(&[u8]) -> Result<Option<(String, &'static SqlType, Value)>>,
+    {
+        let shared_column = std::mem::replace(
+            &mut self.variants[shared],
+            writable_column(&SqlType::String, tz)?,
+        );
+        let mut alternatives = self.alternatives().to_vec();
+        let existing = alternatives.len();
+        for row in 0..self.discriminators.len() {
+            let discriminator = self.discriminators[row];
+            if discriminator == NULL_DISCRIMINATOR || usize::from(discriminator) != shared {
+                continue;
+            }
+            let ValueRef::String(bytes) = shared_column.at(self.offsets[row]) else {
+                return Err(Error::Other("a shared value that is not a string".into()));
+            };
+            let Some((name, sql_type, value)) = decode(bytes)? else {
+                self.discriminators[row] = NULL_DISCRIMINATOR;
+                self.offsets[row] = 0;
+                continue;
+            };
+            let index = match alternatives
+                .iter()
+                .position(|(alternative, _)| *alternative == name)
+            {
+                Some(index) if index >= existing => index,
+                Some(_) => {
+                    return Err(Error::Other(
+                        format!("a shared value of {name}, a type of the column itself").into(),
+                    ))
+                }
+                None => {
+                    if alternatives.len() >= MAX_ALTERNATIVES {
+                        return Err(too_many(alternatives.len() + 1));
+                    }
+                    self.variants.push(loaded_column(&name, tz)?);
+                    alternatives.push((name, sql_type));
+                    alternatives.len() - 1
+                }
+            };
+            let column = make_mut(&mut self.variants[index]);
+            self.offsets[row] = column.len();
+            column.push(value);
+            self.discriminators[row] = index as u8;
+        }
+        self.sql_type = SqlType::Variant(alternatives).into();
+        Ok(self)
+    }
+
+    /// Adds an alternative of no rows of the type named `name`, made as a
+    /// column of it read from the server is, and gives its index.
+    pub(crate) fn add_named_alternative(
+        &mut self,
+        name: String,
+        sql_type: &'static SqlType,
+        tz: Tz,
+    ) -> Result<usize> {
+        let mut alternatives = self.alternatives().to_vec();
+        if alternatives.len() >= MAX_ALTERNATIVES {
+            return Err(too_many(alternatives.len() + 1));
+        }
+        self.variants.push(loaded_column(&name, tz)?);
+        alternatives.push((name, sql_type));
+        self.sql_type = SqlType::Variant(alternatives).into();
+        Ok(self.variants.len() - 1)
+    }
+
     pub(crate) fn clone_data(&self) -> Self {
         VariantColumnData {
             variants: self.variants.clone(),
@@ -356,6 +441,12 @@ impl VariantColumnData {
         self.discriminators.push(NULL_DISCRIMINATOR);
         self.offsets.push(0);
     }
+}
+
+/// An empty column of the type named `name`, as the reader makes it: every
+/// DateTime in it, at any depth, is one the server sends, which writes itself.
+fn loaded_column(name: &str, tz: Tz) -> Result<ArcColumnData> {
+    <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(&mut std::io::empty(), name, 0, tz)
 }
 
 /// An empty column of `sql_type` that writes itself: a DateTime is the one

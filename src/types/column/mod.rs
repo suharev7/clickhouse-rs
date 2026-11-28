@@ -33,6 +33,8 @@ pub(crate) use self::{column_data::ColumnData, string_pool::StringPool};
 pub use self::{concat::ConcatColumnData, numeric::VectorColumnData};
 
 mod array;
+pub(crate) mod binary_type;
+pub(crate) mod binary_value;
 pub(crate) mod chrono_datetime;
 mod chunk;
 mod column_data;

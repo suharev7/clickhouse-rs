@@ -8,8 +8,7 @@
 //! `Dynamic`) and of the shared data. The data is that of each typed path,
 //! each dynamic path, then the shared data: an `Array(Tuple(String,
 //! String))` of the paths past the limit with their values in binary, which
-//! this client does not read (it reads the ends of the arrays, all 0 when
-//! there are none).
+//! are read as dynamic paths of their own (`shared`).
 //!
 //! The paths come in the prefix and the data needs them, so reading the
 //! prefix gives the column a resolved type name: `JSON@N@Paths(...)`, with
@@ -18,6 +17,9 @@
 //! `JSON@N@Text` for JSON as text.
 
 mod column;
+mod shared;
+
+pub(crate) use self::shared::MAX_SHARED_ENTRIES;
 mod text_column;
 
 use std::fmt::Write as _;

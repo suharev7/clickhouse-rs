@@ -263,26 +263,76 @@ async fn test_replicated_dynamic() {
 }
 
 #[tokio::test]
-async fn test_values_past_the_limit_are_an_error() {
-    // Of a Dynamic of one type, the values of the other types are kept as
-    // binary in its shared variant, which this client does not read.
+async fn test_values_past_the_limit() {
+    // Of a Dynamic of one type, the server keeps the values of the other
+    // types with their types in binary in its shared variant; they are read
+    // as values of their types, and written back as such.
     let mut client = client().await;
-    recreate(&mut client, "dynamic_limited", "d Dynamic(max_types=1)").await;
+    for table in ["dynamic_limited", "dynamic_limited_copy"] {
+        recreate(&mut client, table, "id UInt32, d Dynamic(max_types=1)").await;
+    }
     client
         .execute(
-            "INSERT INTO dynamic_limited SELECT \
-             if(number % 2 = 0, number::Dynamic, toString(number)::Dynamic) FROM numbers(10)",
+            "INSERT INTO dynamic_limited SELECT number, multiIf( \
+             number % 7 = 0, number::Dynamic, \
+             number % 7 = 1, concat('s', toString(number))::Dynamic, \
+             number % 7 = 2, (number / 4)::Dynamic, \
+             number % 7 = 3, [number, NULL]::Array(Nullable(Int64))::Dynamic, \
+             number % 7 = 4, toDateTime64(1700000000 + number, 3, 'UTC')::Dynamic, \
+             number % 7 = 5, map('k', number)::Dynamic, \
+             NULL::Dynamic) FROM numbers(700)",
         )
         .await
         .unwrap();
-    let err = client
-        .query("SELECT d FROM dynamic_limited")
-        .fetch_all()
-        .await
-        .expect_err("values past the limit");
-    assert!(err.to_string().contains("shared variant"), "{err}");
-    let mut client = self::client().await;
-    drop_tables(&mut client, &["dynamic_limited"]).await;
+    let texts = "SELECT id, toString(d) AS t FROM dynamic_limited ORDER BY id";
+    let mut expected = Vec::new();
+    for block in blocks(&mut client, texts).await {
+        for row in 0..block.row_count() {
+            expected.push(block.get::<String, _>(row, "t").unwrap());
+        }
+    }
+    let mut rows = 0;
+    for block in blocks(&mut client, "SELECT * FROM dynamic_limited ORDER BY id").await {
+        for row in 0..block.row_count() {
+            let id: u32 = block.get(row, "id").unwrap();
+            match id % 7 {
+                0 => assert_eq!(
+                    block.get::<Option<u64>, _>(row, "d").unwrap(),
+                    Some(u64::from(id))
+                ),
+                1 => {
+                    let s: Option<String> = block.get(row, "d").unwrap();
+                    assert_eq!(s, Some(format!("s{id}")));
+                }
+                2 => {
+                    let f: Option<f64> = block.get(row, "d").unwrap();
+                    assert_eq!(f, Some(f64::from(id) / 4.0));
+                }
+                6 => assert_eq!(block.get::<Option<String>, _>(row, "d").unwrap(), None),
+                _ => assert!(!expected[id as usize].is_empty()),
+            }
+            rows += 1;
+        }
+        client.insert("dynamic_limited_copy", block).await.unwrap();
+    }
+    assert_eq!(rows, 700);
+    let source = digest(
+        &mut client,
+        "SELECT * FROM dynamic_limited",
+        "dynamicType(d)",
+    )
+    .await;
+    assert_eq!(source.1, 700);
+    assert_eq!(
+        digest(
+            &mut client,
+            "SELECT * FROM dynamic_limited_copy",
+            "dynamicType(d)"
+        )
+        .await,
+        source
+    );
+    drop_tables(&mut client, &["dynamic_limited", "dynamic_limited_copy"]).await;
 }
 
 #[tokio::test]
@@ -331,4 +381,50 @@ async fn test_nested_dynamic_round_trip() {
         source
     );
     drop_tables(&mut client, &["dynamic_nested", "dynamic_nested_copy"]).await;
+}
+
+#[tokio::test]
+async fn test_types_beside_shared_values_stay_as_they_are() {
+    // The column's own type keeps its zone, and values past the limit of
+    // types with times in arrays, or maps with keys twice, are written back
+    // as they came.
+    let mut client = client().await;
+    for table in ["dynamic_beside", "dynamic_beside_copy"] {
+        recreate(&mut client, table, "id UInt32, d Dynamic(max_types=1)").await;
+    }
+    client
+        .execute(
+            "INSERT INTO dynamic_beside SELECT number, multiIf( \
+             number % 3 = 0, toDateTime(1700000000 + number, 'Asia/Tokyo')::Dynamic, \
+             number % 3 = 1, [toDateTime(1700000000 + number, 'UTC')]::Dynamic, \
+             map('k', number, 'k', number + 1)::Dynamic) FROM numbers(300)",
+        )
+        .await
+        .unwrap();
+    for block in blocks(&mut client, "SELECT * FROM dynamic_beside").await {
+        client.insert("dynamic_beside_copy", block).await.unwrap();
+    }
+    let shared = client
+        .query("SELECT countIf(isDynamicElementInSharedData(d)) AS s FROM dynamic_beside")
+        .fetch_all()
+        .await
+        .unwrap();
+    assert!(shared.get::<u64, _>(0, "s").unwrap() > 0);
+    let source = digest(
+        &mut client,
+        "SELECT * FROM dynamic_beside",
+        "dynamicType(d)",
+    )
+    .await;
+    assert_eq!(source.1, 300);
+    assert_eq!(
+        digest(
+            &mut client,
+            "SELECT * FROM dynamic_beside_copy",
+            "dynamicType(d)"
+        )
+        .await,
+        source
+    );
+    drop_tables(&mut client, &["dynamic_beside", "dynamic_beside_copy"]).await;
 }

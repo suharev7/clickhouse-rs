@@ -232,21 +232,74 @@ async fn test_json_as_text() {
 }
 
 #[tokio::test]
-async fn test_paths_past_the_limit_are_an_error() {
-    // Of a JSON of one dynamic path, the others are kept as binary in its
-    // shared data, which this client does not read.
+async fn test_paths_past_the_limit() {
+    // Of a JSON of one dynamic path, the server keeps the other paths with
+    // their values in binary in its shared data; they are read as paths of
+    // their own, and written back as such.
     let mut client = client().await;
-    recreate(&mut client, "json_limited", "j JSON(max_dynamic_paths=1)").await;
+    for table in ["json_limited", "json_limited_copy"] {
+        recreate(&mut client, table, "id UInt32, j JSON(max_dynamic_paths=1)").await;
+    }
     client
-        .execute("INSERT INTO json_limited VALUES ('{\"a\":1,\"b\":2,\"c\":3}')")
+        .execute(
+            "INSERT INTO json_limited SELECT number, concat('{\"a\":', toString(number), \
+             ',\"b\":\"x', toString(number % 5), '\",\"c\":[1,', toString(number % 3), \
+             '],\"d\":{\"e\":', toString(number / 2), '},\"f\":[{\"g\":', toString(number), '}]', \
+             if(number % 4 = 0, ',\"h\":true', ''), '}')::JSON FROM numbers(500)",
+        )
         .await
         .unwrap();
-    let err = client
-        .query("SELECT j FROM json_limited")
-        .fetch_all()
+    let texts = "SELECT id, toString(j) AS t FROM json_limited ORDER BY id";
+    let mut expected = Vec::new();
+    for block in blocks(&mut client, texts).await {
+        for row in 0..block.row_count() {
+            expected.push(block.get::<String, _>(row, "t").unwrap());
+        }
+    }
+    let mut rows = 0;
+    for block in blocks(&mut client, "SELECT * FROM json_limited ORDER BY id").await {
+        for row in 0..block.row_count() {
+            let id: u32 = block.get(row, "id").unwrap();
+            assert_eq!(
+                block.get::<String, _>(row, "j").unwrap(),
+                expected[id as usize]
+            );
+            rows += 1;
+        }
+        client.insert("json_limited_copy", block).await.unwrap();
+    }
+    assert_eq!(rows, 500);
+    let source = digest(&mut client, "SELECT * FROM json_limited", &[J_TYPES]).await;
+    assert_eq!(source.1, 500);
+    assert_eq!(
+        digest(&mut client, "SELECT * FROM json_limited_copy", &[J_TYPES]).await,
+        source
+    );
+    drop_tables(&mut client, &["json_limited", "json_limited_copy"]).await;
+}
+
+#[tokio::test]
+async fn test_shared_paths_with_times_round_trip() {
+    // A shared path of an array of times is written back as one.
+    let mut client = client().await;
+    for table in ["json_times", "json_times_copy"] {
+        recreate(&mut client, table, "id UInt32, j JSON(max_dynamic_paths=1)").await;
+    }
+    client
+        .execute(
+            "INSERT INTO json_times SELECT number, concat('{\"a\":', toString(number), \
+             ',\"t\":[\"2020-01-01 00:00:0', toString(number % 10), '\"]}')::JSON FROM numbers(100)",
+        )
         .await
-        .expect_err("paths past the limit");
-    assert!(err.to_string().contains("shared data"), "{err}");
-    let mut client = self::client().await;
-    drop_tables(&mut client, &["json_limited"]).await;
+        .unwrap();
+    for block in blocks(&mut client, "SELECT * FROM json_times").await {
+        client.insert("json_times_copy", block).await.unwrap();
+    }
+    let source = digest(&mut client, "SELECT * FROM json_times", &[J_TYPES]).await;
+    assert_eq!(source.1, 100);
+    assert_eq!(
+        digest(&mut client, "SELECT * FROM json_times_copy", &[J_TYPES]).await,
+        source
+    );
+    drop_tables(&mut client, &["json_times", "json_times_copy"]).await;
 }

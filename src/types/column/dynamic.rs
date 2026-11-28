@@ -20,6 +20,7 @@ use crate::{
     errors::{DriverError, Error, Result},
     types::{
         column::{
+            binary_value::{read_dynamic_value, Typed, Types},
             column_data::{ArcColumnData, BoxColumnData, ColumnData},
             variant::{
                 name_order, parse_variant_type, widened, VariantColumnData, NULL_DISCRIMINATOR,
@@ -252,7 +253,9 @@ pub(crate) struct DynamicColumnData {
 
 impl DynamicColumnData {
     /// Loads the data of a resolved Dynamic: its Variant, whose
-    /// `SharedVariant` holds strings, and none of them.
+    /// `SharedVariant` holds the values of the types past its limit, each a
+    /// string of its type and value in binary. Those are put in alternatives
+    /// of their types, so that the column holds none.
     pub(crate) fn load<R: ReadEx>(
         reader: &mut R,
         limit: Option<usize>,
@@ -265,17 +268,6 @@ impl DynamicColumnData {
                 format!("a Dynamic of {variant_type}").into(),
             ))
         })?;
-        // The values past the limit are refused before their bytes are read.
-        let shared = |name: &str, rows: usize| {
-            if name == SHARED_VARIANT && rows > 0 {
-                return Err(Error::Driver(DriverError::Deserialize(
-                    "values of a Dynamic column past its limit of types (its shared variant) \
-                     are not supported"
-                        .into(),
-                )));
-            }
-            Ok(())
-        };
         let load_type = |name| {
             if name == SHARED_VARIANT {
                 "String"
@@ -283,8 +275,33 @@ impl DynamicColumnData {
                 name
             }
         };
-        let variant = VariantColumnData::load_as(reader, names, size, tz, load_type, shared)?;
+        let mut variant =
+            VariantColumnData::load_as(reader, names, size, tz, load_type, |_, _| Ok(()))?;
+        if let Some(shared) = variant.alternative_of_name(SHARED_VARIANT) {
+            if variant.alternative_rows(shared) > 0 {
+                let mut types = Types::new(tz);
+                variant =
+                    variant.spread(shared, tz, |bytes| read_dynamic_value(bytes, &mut types))?;
+            }
+        }
         Ok(DynamicColumnData { variant, limit, tz })
+    }
+
+    /// Appends a value of the type named, or NULL for `None`; a type it has
+    /// no alternative of becomes one.
+    pub(crate) fn push_typed(&mut self, value: Typed) -> Result<()> {
+        let Some((name, sql_type, value)) = value else {
+            self.variant.push_null();
+            return Ok(());
+        };
+        let index = match self.variant.alternative_of_name(&name) {
+            Some(index) => index,
+            None => self
+                .variant
+                .add_named_alternative(name, sql_type, self.tz)?,
+        };
+        self.variant.push_to(index, value);
+        Ok(())
     }
 
     /// A column of no rows and no types yet.
@@ -575,21 +592,50 @@ mod test {
     }
 
     #[test]
-    fn test_values_in_the_shared_variant_are_an_error() {
+    fn test_values_in_the_shared_variant_take_their_types() {
+        // Rows 5 (Int64, past the limit), 'u' (UInt8 alternative) and NULL in
+        // the shared variant, of Variant(SharedVariant, UInt8).
+        let mut shared = vec![0x0A_u8];
+        shared.extend(5_i64.to_le_bytes());
+        let mut encoder = Encoder::new();
+        encoder.write_bytes(&[0, 1, 0]);
+        encoder.byte_string(&shared);
+        encoder.byte_string([0x00]);
+        encoder.write(7_u8);
+        let input = encoder.get_buffer();
+        let column = DynamicColumnData::load(
+            &mut Cursor::new(&input[..]),
+            None,
+            "Variant(SharedVariant, UInt8)",
+            3,
+            Tz::UTC,
+        )
+        .unwrap();
+        assert_eq!(texts(&column), ["5", "7", "NULL"]);
+        // Written back as a Dynamic of both types, the shared variant empty.
+        let expected = bytes(
+            &["Int64", "UInt8"],
+            &[0, 2, NULL_DISCRIMINATOR],
+            |encoder| {
+                encoder.write(5_i64);
+                encoder.write(7_u8);
+            },
+        );
+        assert_eq!(written(&column), expected);
+
+        // A value that is not one is an error.
         let mut encoder = Encoder::new();
         encoder.write_bytes(&[0]);
         encoder.string("\x0a\x05");
         let input = encoder.get_buffer();
-        let err = DynamicColumnData::load(
+        assert!(DynamicColumnData::load(
             &mut Cursor::new(&input[..]),
             None,
             "Variant(SharedVariant)",
             1,
             Tz::UTC,
         )
-        .err()
-        .expect("a shared variant value");
-        assert!(err.to_string().contains("shared variant"), "{err}");
+        .is_err());
     }
 
     #[test]

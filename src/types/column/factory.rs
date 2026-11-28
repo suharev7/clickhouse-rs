@@ -254,7 +254,7 @@ fn parse_fixed_string(source: &str) -> Option<usize> {
     }
 }
 
-fn parse_nullable_type(source: &str) -> Option<&str> {
+pub(super) fn parse_nullable_type(source: &str) -> Option<&str> {
     if !source.starts_with("Nullable") {
         return None;
     }
@@ -268,7 +268,7 @@ fn parse_nullable_type(source: &str) -> Option<&str> {
     Some(inner_type)
 }
 
-fn parse_array_type(source: &str) -> Option<&str> {
+pub(super) fn parse_array_type(source: &str) -> Option<&str> {
     if !source.starts_with("Array") {
         return None;
     }
@@ -277,13 +277,24 @@ fn parse_array_type(source: &str) -> Option<&str> {
     Some(inner_type)
 }
 
-fn parse_map_type(source: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     if !source.starts_with("Map") {
         return None;
     }
 
     let body = &source[4..source.len() - 1];
-    let comma_pos = body.chars().position(|c| c == ',')?;
+    // The comma between key and value types, not one inside them, as in
+    // Map(Decimal(9, 2), String).
+    let mut depth = 0_usize;
+    let comma_pos = body.char_indices().find_map(|(pos, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return Some(pos),
+            _ => {}
+        }
+        None
+    })?;
 
     let key = body[0..comma_pos].trim();
     let value = body[comma_pos + 1..].trim();
@@ -291,12 +302,13 @@ fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     Some((key, value))
 }
 
-fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
+pub(super) fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)> {
     if !source.starts_with("SimpleAggregateFunction(") || !source.ends_with(')') {
         return None;
     }
 
-    let args = source[23..].trim_matches(|c| c == '(' || c == ')');
+    // Only the wrapper's own parentheses: the type may end in more of them.
+    let args = &source["SimpleAggregateFunction(".len()..source.len() - 1];
     let sep_index = args.find(',')?;
 
     let agg_func = args[..sep_index].trim();
@@ -516,7 +528,7 @@ fn parse_date_time64(source: &str) -> Option<(u32, Option<String>)> {
     }
 }
 
-fn parse_low_cardinality(source: &str) -> Option<&str> {
+pub(super) fn parse_low_cardinality(source: &str) -> Option<&str> {
     if !source.starts_with("LowCardinality") {
         return None;
     }
@@ -764,6 +776,11 @@ mod test {
         let actual = parse_map_type(s);
         let expected = Some(("UInt8", "Map(UInt8,UInt8)"));
         assert_eq!(actual, expected);
+
+        assert_eq!(
+            parse_map_type("Map(Decimal(9, 2), LowCardinality(String))"),
+            Some(("Decimal(9, 2)", "LowCardinality(String)"))
+        );
     }
 
     #[test]

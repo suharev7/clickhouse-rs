@@ -18,6 +18,7 @@ use pin_project::pin_project;
 
 use crate::{
     binary::Parser,
+    client_info,
     errors::{DriverError, Error, Result},
     io::{read_to_end::read_to_end, Stream as InnerStream},
     pool::{Inner, Pool},
@@ -155,41 +156,53 @@ impl TransportStatus {
 
 impl<'p> ClickhouseTransportProj<'p> {
     fn try_parse_msg(&mut self) -> Poll<Option<io::Result<Packet<()>>>> {
-        let pos;
-        let ret = {
-            let mut cursor = Cursor::new(&self.rd);
+        // Log and ProfileEvents packets are read and dropped; their bytes are
+        // let go of with the packet after them, or when no more is buffered,
+        // so that a run of them is neither parsed again on every read nor
+        // shifted out one by one.
+        let mut consumed = 0;
+        let ret = loop {
+            let mut cursor = Cursor::new(&self.rd[consumed..]);
             let res = {
                 let mut parser = Parser::new(&mut cursor, self.info);
-                parser.parse_packet(self.info.revision)
+                parser.parse_next(self.info.revision)
             };
-            pos = cursor.position() as usize;
+            let pos = cursor.position() as usize;
 
-            if let Ok(Packet::Hello(_, ref packet)) = res {
+            if let Ok(Some(Packet::Hello(_, ref packet))) = res {
                 self.info.timezone = Some(packet.timezone);
-                self.info.revision = packet.revision;
+                self.info.revision = client_info::negotiated(packet.revision);
             }
 
             match res {
-                Ok(val) => Poll::Ready(Some(Ok(val))),
-                Err(e) => {
-                    if e.is_would_block() {
-                        Poll::Pending
-                    } else {
-                        Poll::Ready(Some(Err(e.into())))
+                Ok(Some(val)) => {
+                    consumed += pos;
+                    break Poll::Ready(Some(Ok(val)));
+                }
+                Ok(None) => {
+                    consumed += pos;
+                    if consumed == self.rd.len() {
+                        break Poll::Pending;
                     }
+                }
+                Err(e) if e.is_would_block() => break Poll::Pending,
+                Err(e) => {
+                    consumed += pos;
+                    break Poll::Ready(Some(Err(e.into())));
                 }
             }
         };
 
-        match ret {
-            Poll::Pending => (),
-            _ => {
-                // Data is consumed
-                let new_len = self.rd.len() - pos;
-                unsafe {
-                    ptr::copy(self.rd.as_ptr().add(pos), self.rd.as_mut_ptr(), new_len);
-                    self.rd.set_len(new_len);
-                }
+        if consumed > 0 {
+            // Data is consumed
+            let new_len = self.rd.len() - consumed;
+            unsafe {
+                ptr::copy(
+                    self.rd.as_ptr().add(consumed),
+                    self.rd.as_mut_ptr(),
+                    new_len,
+                );
+                self.rd.set_len(new_len);
             }
         }
 
@@ -398,6 +411,13 @@ impl Stream for PacketStream {
 }
 
 impl ClickhouseTransport {
+    /// Sends `cmd`, which the server does not answer.
+    pub(crate) async fn send_only(mut self, cmd: Cmd) -> Result<Self> {
+        self.cmds.push_back(cmd);
+        std::future::poll_fn(|cx| self.send(cx)).await?;
+        Ok(self)
+    }
+
     pub(crate) fn call(mut self, req: Cmd) -> PacketStream {
         self.cmds.push_back(req);
         PacketStream {

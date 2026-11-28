@@ -480,8 +480,9 @@ impl<K: ColumnType> Column<K> {
         pointers: &[*mut *const u8],
         level: u8,
         props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
-        self.data.get_internal(pointers, level, props)
+        self.data.get_internal(pointers, level, props, expected)
     }
 
     pub(crate) unsafe fn get_internals<D>(
@@ -489,9 +490,10 @@ impl<K: ColumnType> Column<K> {
         data: &mut D,
         level: u8,
         props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
         self.data
-            .get_internals(data as *mut D as *mut (), level, props)
+            .get_internals(data as *mut D as *mut (), level, props, expected)
     }
 }
 

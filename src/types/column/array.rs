@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use std::sync::Arc;
 
 use chrono_tz::Tz;
@@ -111,13 +112,16 @@ impl ColumnData for ArrayColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
-        if level == self.sql_type().level() {
+        let own = self.sql_type();
+        if level == own.level() {
+            expect_type(own, expected)?;
             *pointers[0] = self.offsets.as_ptr() as *const u8;
             *(pointers[1] as *mut usize) = self.offsets.len();
             Ok(())
         } else {
-            self.inner.get_internal(pointers, level, props)
+            self.inner.get_internal(pointers, level, props, expected)
         }
     }
 

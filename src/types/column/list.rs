@@ -41,8 +41,13 @@ where
         self.data.resize(new_len, value);
     }
 
-    pub(super) unsafe fn set_len(&mut self, new_len: usize) {
-        self.data.set_len(new_len);
+    /// A list of `len` values whose bytes are all zero, to read a column into:
+    /// the reader writes into initialised memory.
+    pub(crate) fn zeroed(len: usize) -> List<T> {
+        let zero = T::unmarshal(T::buffer().as_ref());
+        Self {
+            data: vec![zero; len],
+        }
     }
 
     pub(super) unsafe fn as_ptr(&self) -> *const T {

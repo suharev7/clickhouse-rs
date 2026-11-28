@@ -67,8 +67,9 @@ impl ColumnData for SimpleAggregateFunctionColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
-        self.inner.get_internal(pointers, level, props)
+        self.inner.get_internal(pointers, level, props, expected)
     }
 
     fn cast_to(&self, _this: &ArcColumnData, target: &SqlType) -> Option<ArcColumnData> {

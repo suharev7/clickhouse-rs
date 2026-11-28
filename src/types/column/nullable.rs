@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use std::sync::Arc;
 
 use crate::{
@@ -95,13 +96,16 @@ impl ColumnData for NullableColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
-        if level == self.sql_type().level() {
+        let own = self.sql_type();
+        if level == own.level() {
+            expect_type(own, expected)?;
             *pointers[0] = self.nulls.as_ptr();
             *(pointers[1] as *mut usize) = self.len();
             Ok(())
         } else {
-            self.inner.get_internal(pointers, level, props)
+            self.inner.get_internal(pointers, level, props, expected)
         }
     }
 

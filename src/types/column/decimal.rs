@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use chrono_tz::Tz;
 use either::Either;
 use std::sync::Arc;
@@ -195,9 +196,12 @@ impl ColumnData for DecimalColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         _props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         assert_eq!(level, 0);
-        self.inner.get_internal(pointers, 0, 0)?;
+        self.inner
+            .get_internal(pointers, 0, 0, &self.inner.sql_type())?;
         *(pointers[2] as *mut NoBits) = self.nobits;
         Ok(())
     }

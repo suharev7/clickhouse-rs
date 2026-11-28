@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use chrono::{prelude::*, LocalResult};
 use chrono_tz::Tz;
 use lazy_static::lazy_static;
@@ -31,10 +32,7 @@ impl DateTime64ColumnData {
         precision: u32,
         tz: Tz,
     ) -> Result<DateTime64ColumnData> {
-        let mut data = List::with_capacity(size);
-        unsafe {
-            data.set_len(size);
-        }
+        let mut data = List::zeroed(size);
         reader.read_bytes(data.as_mut())?;
         Ok(DateTime64ColumnData {
             data,
@@ -88,7 +86,9 @@ impl ColumnData for DateTime64ColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         _props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         assert_eq!(level, 0);
         let (precision, tz) = &self.params;
         *pointers[0] = self.data.as_ptr() as *const u8;
@@ -98,7 +98,14 @@ impl ColumnData for DateTime64ColumnData {
         Ok(())
     }
 
-    unsafe fn get_internals(&self, data_ptr: *mut (), _level: u8, _props: u32) -> Result<()> {
+    unsafe fn get_internals(
+        &self,
+        data_ptr: *mut (),
+        _level: u8,
+        _props: u32,
+        expected: &SqlType,
+    ) -> Result<()> {
+        expect_type(self.sql_type(), expected)?;
         let (precision, tz) = &self.params;
         unsafe {
             let data_ref = &mut *(data_ptr as *mut DateTimeInternals);

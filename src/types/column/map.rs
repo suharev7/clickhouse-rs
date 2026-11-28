@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use crate::{
     binary::{Encoder, ReadEx},
     errors::Result,
@@ -124,10 +125,14 @@ impl ColumnData for MapColumnData {
         pointers: &[*mut *const u8],
         level: u8,
         props: u32,
+        expected: &SqlType,
     ) -> Result<()> {
         if props == 1 {
-            self.keys.get_internal(pointers, level, 0)
-        } else if level == self.sql_type().level() {
+            return self.keys.get_internal(pointers, level, 0, expected);
+        }
+        let own = self.sql_type();
+        if level == own.level() {
+            expect_type(own, expected)?;
             *pointers[0] = self.offsets.as_ptr() as *const u8;
             *(pointers[1] as *mut usize) = self.offsets.len();
             Ok(())
@@ -136,7 +141,8 @@ impl ColumnData for MapColumnData {
                 0 => 0,
                 _ => 1 | (((props >> 1) - 1) << 1),
             };
-            self.values.get_internal(pointers, level, new_props)
+            self.values
+                .get_internal(pointers, level, new_props, expected)
         }
     }
 

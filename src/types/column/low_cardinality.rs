@@ -1,3 +1,4 @@
+use super::column_data::expect_type;
 use chrono_tz::Tz;
 use std::{borrow::Cow, collections::HashMap, mem, ptr, sync::Arc};
 
@@ -345,9 +346,21 @@ impl ColumnData for LowCardinalityColumnData {
         self.inner.get_timezone()
     }
 
-    unsafe fn get_internals(&self, data_ptr: *mut (), level: u8, props: u32) -> Result<()> {
+    unsafe fn get_internals(
+        &self,
+        data_ptr: *mut (),
+        level: u8,
+        props: u32,
+        expected: &SqlType,
+    ) -> Result<()> {
+        // Level 1 is the keys, level 0 the dictionary. Both are only for a
+        // caller that reads the column as LowCardinality: a plain type would
+        // read the dictionary entries instead of the rows.
+        expect_type(self.sql_type(), expected)?;
         if level != 1 {
-            return self.inner.get_internals(data_ptr, level, props);
+            return self
+                .inner
+                .get_internals(data_ptr, level, props, &self.inner.sql_type());
         }
         let Some(accessor) = self.inner.get_low_cardinality_accessor() else {
             return Err(Error::FromSql(FromSqlError::UnsupportedOperation));

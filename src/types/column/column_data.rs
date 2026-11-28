@@ -26,16 +26,48 @@ pub trait ColumnData {
 
     fn clone_instance(&self) -> BoxColumnData;
 
+    /// Hands out raw pointers to the storage of the node at `level` for the
+    /// fast iterators. `expected` is the type the caller is about to read
+    /// that storage as: the node that writes the pointers checks it against
+    /// its own type and fails instead, so a mismatched type is an error, not
+    /// a misread of memory.
+    ///
+    /// # Safety
+    ///
+    /// `pointers` must hold as many writable slots as the node that `level`
+    /// and `props` reach fills, each of the kind it writes there (a pointer, a
+    /// `usize` or a `NoBits`): the layout depends on that node and on the
+    /// access (a numeric leaf writes its data and length, a concatenated
+    /// column at level `0xff` one pointer to its chunks), which matching
+    /// `expected` does not check. The pointers it writes must not be used
+    /// after the column is dropped or changed.
     unsafe fn get_internal(
         &self,
         _pointers: &[*mut *const u8],
         _level: u8,
         _props: u32,
+        _expected: &SqlType,
     ) -> Result<()> {
         Err(Error::FromSql(FromSqlError::UnsupportedOperation))
     }
 
-    unsafe fn get_internals(&self, _data: *mut (), _level: u8, _props: u32) -> Result<()> {
+    /// Like [`ColumnData::get_internal`], for nodes that fill a structure.
+    ///
+    /// # Safety
+    ///
+    /// `data` must point to a properly aligned, writable instance of the
+    /// structure that the node reached through `level` and `props` fills: for
+    /// a `LowCardinality` column, `LowCardinalityInternals` at level 1 (its
+    /// keys) and its dictionary's structure at level 0 (`DateTimeInternals`
+    /// for dates), with the same `expected` type for both. The pointers it
+    /// writes must not be used after the column is dropped or changed.
+    unsafe fn get_internals(
+        &self,
+        _data: *mut (),
+        _level: u8,
+        _props: u32,
+        _expected: &SqlType,
+    ) -> Result<()> {
         Err(Error::FromSql(FromSqlError::UnsupportedOperation))
     }
 
@@ -47,6 +79,19 @@ pub trait ColumnData {
 
     fn get_low_cardinality_accessor(&self) -> Option<&dyn LowCardinalityAccessor> {
         None
+    }
+}
+
+/// Checks in `get_internal` that the node handing out its storage has the
+/// type the caller is about to read it as.
+pub(crate) fn expect_type(own: SqlType, expected: &SqlType) -> Result<()> {
+    if own == *expected {
+        Ok(())
+    } else {
+        Err(Error::FromSql(FromSqlError::InvalidType {
+            src: own.to_string(),
+            dst: expected.to_string(),
+        }))
     }
 }
 

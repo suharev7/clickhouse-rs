@@ -10,6 +10,9 @@ use crate::{
     types::{Block, Packet, ProfileInfo, Progress, ServerInfo, TableColumns},
 };
 
+/// The first byte of an HTTP response ("H"), never a native packet type.
+const HTTP_FIRST_BYTE: u64 = 0x48;
+
 /// The internal clickhouse response parser.
 pub(crate) struct Parser<'i, T> {
     reader: T,
@@ -45,8 +48,28 @@ impl<'i, T: Read> Parser<'i, T> {
                 Ok(self.parse_block()?)
             }
             protocol::SERVER_END_OF_STREAM => Ok(Packet::Eof(())),
+            HTTP_FIRST_BYTE => self.http_reply(packet),
             _ => Err(Error::Driver(DriverError::UnknownPacket { packet })),
         }
+    }
+
+    /// No packet type is 0x48; an HTTP server's reply starts with that byte,
+    /// the "H" of "HTTP/". Say so instead of reporting an unknown packet.
+    fn http_reply(&mut self, packet: u64) -> Result<Packet<()>> {
+        // Byte by byte, so that a mismatch is reported at once instead of
+        // waiting for bytes that may never come.
+        for expected in *b"TTP/" {
+            let byte: u8 = self.reader.read_scalar()?;
+            if byte != expected {
+                return Err(Error::Driver(DriverError::UnknownPacket { packet }));
+            }
+        }
+        Err(Error::Other(
+            "the server answered over HTTP: this client speaks the native TCP protocol, \
+             so connect to the server's native port (9000 by default, 9440 with TLS), \
+             not to its HTTP interface (8123 by default)"
+                .into(),
+        ))
     }
 
     fn parse_block(&mut self) -> Result<Packet<()>> {
@@ -177,5 +200,46 @@ impl<'i, T: Read> Parser<'i, T> {
     fn parse_pong(&self) -> Packet<()> {
         trace!("[process]      <- pong");
         Packet::Pong(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn parse(bytes: &[u8]) -> Result<Packet<()>> {
+        let info = TransportInfo {
+            timezone: None,
+            revision: 0,
+            compress: false,
+        };
+        Parser::new(Cursor::new(bytes), &info).parse_packet(0)
+    }
+
+    #[test]
+    fn test_http_reply_is_reported_as_http() {
+        let reply = b"HTTP/1.0 400 Bad Request\r\nContent-Type: text/html\r\n\r\n";
+        let message = parse(reply).unwrap_err().to_string();
+        assert!(message.contains("answered over HTTP"), "{message}");
+        assert!(message.contains("native port"), "{message}");
+    }
+
+    #[test]
+    fn test_other_0x48_is_still_an_unknown_packet() {
+        let message = parse(b"Hello").unwrap_err().to_string();
+        assert!(message.contains("Unknown packet 0x48"), "{message}");
+    }
+
+    #[test]
+    fn test_short_http_reply_waits_for_more_bytes() {
+        assert!(parse(b"HT").unwrap_err().is_would_block());
+    }
+
+    #[test]
+    fn test_short_mismatch_is_reported_without_waiting() {
+        let message = parse(b"Hx").unwrap_err().to_string();
+        assert!(message.contains("Unknown packet 0x48"), "{message}");
     }
 }

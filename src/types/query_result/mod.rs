@@ -86,11 +86,13 @@ impl<'a> QueryResult<'a> {
         self.client
             .wrap_stream::<'a, _>(move |c: &'a mut ClientHandle| {
                 info!("[send query] {}", query.get_sql());
+                // The transport first: a handle without one stays attached.
+                let transport = c.get_inner()?;
                 c.pool.detach();
 
                 let context = c.context.clone();
 
-                let inner = c.get_inner()?.call(Cmd::SendQuery(query, context));
+                let inner = transport.call(Cmd::SendQuery(query, context));
 
                 Ok(BlockStream::<'a>::new(c, inner, skip_first_block))
             })

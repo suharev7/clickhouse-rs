@@ -89,6 +89,11 @@ impl<'a> Stream for BlockStream<'a> {
                 Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err.into()))),
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
+                    // The server closed the connection: the next query opens a
+                    // new one.
+                    if !self.client.pool.is_attached() {
+                        self.client.pool.attach();
+                    }
                     self.state = BlockStreamState::Error;
                     return Poll::Ready(Some(Err(Error::Io(std::io::Error::from(
                         ErrorKind::UnexpectedEof,
@@ -107,6 +112,13 @@ impl<'a> Stream for BlockStream<'a> {
                 }
                 Packet::ProfileInfo(_) | Packet::Progress(_) => {}
                 Packet::Exception(exception) => {
+                    // The exception ends the query. The connection is not used
+                    // again (a ping on it goes unanswered): the next query opens
+                    // a new one, as after an error of execute.
+                    drop(self.inner.take_transport());
+                    if !self.client.pool.is_attached() {
+                        self.client.pool.attach();
+                    }
                     self.state = BlockStreamState::Finished;
                     return Poll::Ready(Some(Err(Error::Server(exception))));
                 }

@@ -539,7 +539,9 @@ impl ClientHandle {
     {
         let ping_before_query = try_opt!(self.context.options.get()).ping_before_query;
 
-        if ping_before_query {
+        // Without a connection (the last one ended with an error) the check
+        // opens a new one, also when no ping is wanted.
+        if ping_before_query || self.inner.is_none() {
             self.check_connection().await?;
         }
         f(self).await
@@ -554,7 +556,7 @@ impl ClientHandle {
             Err(err) => return Box::pin(stream::once(future::err(err))),
         };
 
-        if ping_before_query {
+        if ping_before_query || self.inner.is_none() {
             let fut: BoxFuture<'a, BoxStream<'a, Result<Block>>> = Box::pin(async move {
                 let inner: BoxStream<'a, Result<Block>> = match self.check_connection().await {
                     Ok(_) => match f(self) {

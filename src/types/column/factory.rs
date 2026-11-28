@@ -283,7 +283,18 @@ pub(crate) fn parse_map_type(source: &str) -> Option<(&str, &str)> {
     }
 
     let body = &source[4..source.len() - 1];
-    let comma_pos = body.chars().position(|c| c == ',')?;
+    // The comma between key and value types, not one inside them, as in
+    // Map(Decimal(9, 2), String).
+    let mut depth = 0_usize;
+    let comma_pos = body.char_indices().find_map(|(pos, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return Some(pos),
+            _ => {}
+        }
+        None
+    })?;
 
     let key = body[0..comma_pos].trim();
     let value = body[comma_pos + 1..].trim();
@@ -296,7 +307,8 @@ pub(crate) fn parse_simple_agg_fun(source: &str) -> Option<(SimpleAggFunc, &str)
         return None;
     }
 
-    let args = source[23..].trim_matches(|c| c == '(' || c == ')');
+    // Only the wrapper's own parentheses: the type may end in more of them.
+    let args = &source["SimpleAggregateFunction(".len()..source.len() - 1];
     let sep_index = args.find(',')?;
 
     let agg_func = args[..sep_index].trim();
@@ -764,6 +776,11 @@ mod test {
         let actual = parse_map_type(s);
         let expected = Some(("UInt8", "Map(UInt8,UInt8)"));
         assert_eq!(actual, expected);
+
+        assert_eq!(
+            parse_map_type("Map(Decimal(9, 2), LowCardinality(String))"),
+            Some(("Decimal(9, 2)", "LowCardinality(String)"))
+        );
     }
 
     #[test]

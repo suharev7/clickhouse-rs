@@ -27,10 +27,11 @@ use crate::{
             },
             gather::nullable_inner,
             low_cardinality::{
-                HAS_ADDITIONAL_KEYS_BIT, INDEX_TYPE_MASK, LOW_CARDINALITY_VERSION,
+                HAS_ADDITIONAL_KEYS_BIT, INDEX_TYPE_MASK,
                 NEED_GLOBAL_DICTIONARY_BIT,
             },
             sparse::{Kinds, END_OF_GRANULE},
+            state_prefix::read_state_prefix,
         },
         decimal::NoBits,
     },
@@ -179,6 +180,13 @@ fn column(bytes: &[u8], start: usize, rows: usize, revision: u64, scans: &mut Sc
     let pos = cursor.position() as usize;
     let size_stream =
         revision >= protocol::DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION;
+    // The prefixes as the reader reads them: one it rejects is its to report.
+    let pos = if rows > 0 {
+        read_state_prefix(&mut cursor, &type_name).map_err(stop)?;
+        cursor.position() as usize
+    } else {
+        pos
+    };
     match &kinds {
         // No rows are no bytes of data, sparse or not.
         Some(kinds) if rows > 0 => special(bytes, pos, &type_name, rows, size_stream, kinds, scans),
@@ -532,17 +540,15 @@ fn scan_strings(bytes: &[u8], rows: usize, size_stream: bool, scan: &mut Scan) -
 /// lengths at every revision), the number of keys and the keys, as
 /// `read_inner` reads them; no rows are no bytes.
 fn low_cardinality(bytes: &[u8], pos: usize, inner: &str, rows: usize, scans: &mut Scans) -> Walk {
+    // The dictionary of LowCardinality(Nullable(T)) holds plain values of T.
+    let dictionary_type = parse_nullable_type(inner).unwrap_or(inner);
     // No rows are no bytes; the reader still checks the dictionary's type.
     if rows == 0 {
-        return data(bytes, pos, inner, 0, false, scans);
+        return data(bytes, pos, dictionary_type, 0, false, scans);
     }
-    // A version or flags the reader rejects are its to report.
-    let version_end = need(bytes, pos, 8)?;
-    if u64_at(bytes, pos) != LOW_CARDINALITY_VERSION {
-        return Err(Stop::Unknown);
-    }
-    let flags_end = need(bytes, version_end, 8)?;
-    let flags = u64_at(bytes, version_end);
+    // Flags the reader rejects are its to report; the version is a prefix.
+    let flags_end = need(bytes, pos, 8)?;
+    let flags = u64_at(bytes, pos);
     if flags & NEED_GLOBAL_DICTIONARY_BIT != 0 || flags & HAS_ADDITIONAL_KEYS_BIT == 0 {
         return Err(Stop::Unknown);
     }
@@ -552,7 +558,7 @@ fn low_cardinality(bytes: &[u8], pos: usize, inner: &str, rows: usize, scans: &m
     };
     let dictionary_end = need(bytes, flags_end, 8)?;
     let dictionary = usize::try_from(u64_at(bytes, flags_end)).map_err(|_| Stop::Unknown)?;
-    let pos = data(bytes, dictionary_end, inner, dictionary, false, scans)?;
+    let pos = data(bytes, dictionary_end, dictionary_type, dictionary, false, scans)?;
     let keys_end = need(bytes, pos, 8)?;
     let keys = usize::try_from(u64_at(bytes, pos)).map_err(|_| Stop::Unknown)?;
     fixed(bytes, keys_end, keys, width)

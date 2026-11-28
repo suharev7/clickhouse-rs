@@ -53,6 +53,7 @@ mod nullable;
 mod numeric;
 mod simple_agg_func;
 mod sparse;
+mod state_prefix;
 mod string;
 mod string_pool;
 mod util;
@@ -207,6 +208,9 @@ impl<K: ColumnType> Column<K> {
             reader,
             revision >= protocol::DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION,
         );
+        if size > 0 {
+            state_prefix::read_state_prefix(&mut reader, &type_name)?;
+        }
         // No rows are no bytes of data, sparse or not.
         let data = match &kinds {
             Some(kinds) if size > 0 => sparse::load(&mut reader, &type_name, size, tz, kinds)?,
@@ -241,12 +245,16 @@ impl<K: ColumnType> Column<K> {
     }
 
     pub(crate) fn write(&self, encoder: &mut Encoder, revision: u64) {
+        let sql_type = self.data.sql_type();
         encoder.string(&self.name);
-        encoder.string(self.data.sql_type().to_string().as_ref());
+        encoder.string(sql_type.to_string().as_ref());
         if revision >= protocol::DBMS_MIN_REVISION_WITH_CUSTOM_SERIALIZATION {
             encoder.write(0_u8); // no custom serialization
         }
         let len = self.data.len();
+        if len > 0 {
+            state_prefix::write_state_prefix(encoder, &sql_type);
+        }
         let size_stream = encoder.set_string_size_stream(
             revision >= protocol::DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION,
         );
@@ -276,7 +284,9 @@ impl<K: ColumnType> Column<K> {
         }
 
         match (dst_type.clone(), src_type.clone()) {
-            (SqlType::LowCardinality(inner), src_type) if src_type.is_inner_low_cardinality() => {
+            (SqlType::LowCardinality(inner), src_type)
+                if fits_low_cardinality(inner, &src_type, false) =>
+            {
                 let name = self.name().to_owned();
                 let tz = self.data.get_timezone().unwrap_or(Tz::Zulu);
                 let mut low_card_data = LowCardinalityColumnData::empty(inner, tz, self.len())?;
@@ -295,6 +305,24 @@ impl<K: ColumnType> Column<K> {
                 Ok(Column {
                     name,
                     data: Arc::new(low_card_data),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // For example Array(String) into Array(LowCardinality(String)): the
+            // elements are pushed one by one into a column of the target type.
+            (SqlType::Array(SqlType::LowCardinality(dictionary)), SqlType::Array(src_inner))
+                if fits_low_cardinality(dictionary, src_inner, true) =>
+            {
+                let name = self.name().to_owned();
+                let tz = self.data.get_timezone().unwrap_or(Tz::Zulu);
+                let mut data =
+                    <dyn ColumnData>::from_type::<BoxColumnWrapper>(dst_type, tz, self.len())?;
+                for i in 0..self.len() {
+                    data.push(self.at(i).into());
+                }
+                Ok(Column {
+                    name,
+                    data: Arc::from(data),
                     _marker: marker::PhantomData,
                 })
             }
@@ -535,6 +563,30 @@ impl<K: ColumnType> Column<K> {
         self.data
             .get_internals(data as *mut D as *mut (), level, props)
     }
+}
+
+/// Whether values of type `src` can go into a `LowCardinality` column whose
+/// dictionary type is `dictionary` (`T` or `Nullable(T)`). NULLs need a
+/// nullable dictionary, and the dictionary needs a type it can index by value.
+/// `DateTime` dictionaries are converted to their wire form only for a
+/// top-level, non-nullable column, so they are refused elsewhere.
+fn fits_low_cardinality(dictionary: &SqlType, src: &SqlType, nested: bool) -> bool {
+    let (dictionary, src, nullable): (&SqlType, &SqlType, bool) = match (dictionary, src) {
+        (SqlType::Nullable(dictionary), SqlType::Nullable(src)) => (dictionary, src, true),
+        (SqlType::Nullable(dictionary), src) => (dictionary, src, true),
+        (_, SqlType::Nullable(_)) => return false,
+        (dictionary, src) => (dictionary, src, false),
+    };
+    if dictionary.is_datetime() && (nullable || nested) {
+        return false;
+    }
+    dictionary.is_inner_low_cardinality()
+        && (dictionary == src
+            || matches!(
+                (dictionary, src),
+                (SqlType::DateTime(_), SqlType::DateTime(_))
+                    | (SqlType::FixedString(_), SqlType::String)
+            ))
 }
 
 pub(crate) fn new_column<K: ColumnType>(

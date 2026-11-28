@@ -1,4 +1,5 @@
 use chrono_tz::Tz;
+use either::Either;
 use std::{borrow::Cow, collections::HashMap, mem, ptr, sync::Arc};
 
 use crate::{
@@ -7,6 +8,7 @@ use crate::{
     types::{
         column::{
             column_data::{ArcColumnData, BoxColumnData, LowCardinalityAccessor},
+            factory::parse_nullable_type,
             ArcColumnWrapper, ColumnData, VectorColumnData,
         },
         SqlType, Value, ValueRef,
@@ -22,8 +24,11 @@ const TUINT16: u64 = 1;
 const TUINT32: u64 = 2;
 const TUINT64: u64 = 3;
 
-pub(super) const LOW_CARDINALITY_VERSION: u64 = 1;
 pub(super) const INDEX_TYPE_MASK: u64 = 0xff;
+
+/// In the dictionary of a `LowCardinality(Nullable(T))` column, the slot that
+/// stands for NULL; the dictionary itself holds plain `T` values.
+const NULL_SLOT: usize = 0;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum IndexType {
@@ -143,7 +148,8 @@ impl LowCardinalityIndex {
     }
 
     fn push(&mut self, value: usize) {
-        if self.len() + 1 > self.max_len() {
+        // The key type has to hold the dictionary slot, whatever the row count.
+        while value > self.max_len() {
             *self = self.inc_max_len();
         }
         match self {
@@ -180,9 +186,12 @@ impl Default for LowCardinalityInternals {
 }
 
 pub(crate) struct LowCardinalityColumnData {
+    /// The dictionary. For `LowCardinality(Nullable(T))` it holds plain `T`
+    /// values and its slot `NULL_SLOT` stands for NULL.
     pub(crate) inner: ArcColumnData,
     pub(crate) index: LowCardinalityIndex,
     pub(crate) value_map: Option<HashMap<Value, usize>>,
+    pub(crate) nullable: bool,
 }
 
 impl LowCardinalityColumnData {
@@ -192,11 +201,24 @@ impl LowCardinalityColumnData {
         size: usize,
         tz: Tz,
     ) -> Result<Self> {
-        let (inner, index) = read_inner(reader, inner_type, size, tz)?;
+        let (nullable, dictionary_type) = match parse_nullable_type(inner_type) {
+            Some(inner) => (true, inner),
+            None => (false, inner_type),
+        };
+        let (mut inner, index) = read_inner(reader, dictionary_type, size, tz)?;
+        if nullable && inner.len() == 0 {
+            // Nothing was sent for an empty column; keep the reserved slots
+            // so that rows appended later land after them.
+            let dictionary_type = inner.sql_type();
+            let dictionary = Arc::get_mut(&mut inner).expect("just loaded");
+            dictionary.push(Value::default(dictionary_type.clone()));
+            dictionary.push(Value::default(dictionary_type));
+        }
         Ok(LowCardinalityColumnData {
             inner,
             index,
             value_map: None,
+            nullable,
         })
     }
 
@@ -205,18 +227,33 @@ impl LowCardinalityColumnData {
         timezone: Tz,
         capacity: usize,
     ) -> Result<LowCardinalityColumnData> {
+        let (nullable, dictionary_type) = match inner {
+            SqlType::Nullable(inner) => (true, *inner),
+            _ => (false, inner),
+        };
+        let mut dictionary = <dyn ColumnData>::from_type::<ArcColumnWrapper>(
+            dictionary_type.clone(),
+            timezone,
+            capacity,
+        )?;
+        if nullable {
+            // The NULL slot, then the slot of the inner type's default value.
+            let dictionary = Arc::get_mut(&mut dictionary).expect("just created");
+            dictionary.push(Value::default(dictionary_type.clone()));
+            dictionary.push(Value::default(dictionary_type.clone()));
+        }
         Ok(LowCardinalityColumnData {
-            inner: <dyn ColumnData>::from_type::<ArcColumnWrapper>(
-                inner.clone(),
-                timezone,
-                capacity,
-            )?,
+            inner: dictionary,
             index: LowCardinalityIndex::UInt8(VectorColumnData::<u8>::with_capacity(capacity)),
             value_map: None,
+            nullable,
         })
     }
 }
 
+/// Reads the data phase of a `LowCardinality` column with `size` values; the
+/// key version was read in the column's state-prefix phase. A nested column
+/// with no values writes nothing at all.
 fn read_inner<R: ReadEx>(
     reader: &mut R,
     inner_type: &str,
@@ -230,7 +267,6 @@ fn read_inner<R: ReadEx>(
         return Ok((inner, keys));
     }
 
-    read_prefix(reader)?;
     let flags: u64 = reader.read_scalar()?;
     let index_type = IndexType::from_flags(flags)?;
 
@@ -266,31 +302,28 @@ fn read_inner<R: ReadEx>(
     Ok((inner, keys))
 }
 
-fn read_prefix<R: ReadEx>(reader: &mut R) -> Result<()> {
-    let version: u64 = reader.read_scalar()?;
-    if version != LOW_CARDINALITY_VERSION {
-        return Err(Error::Driver(DriverError::Deserialize(Cow::from(
-            "Invalid low cardinality version",
-        ))));
-    }
-    Ok(())
-}
-
 impl LowCardinalityColumnData {
+    /// Maps every dictionary value to its slot; for a nullable column the
+    /// NULL slot is left out, NULL values go there directly.
     fn get_value_map(&self) -> HashMap<Value, usize> {
-        (0..self.index.len())
-            .map(|index| {
-                let value_index = self.index.get_by_index(index);
-                let value: Value = self.inner.at(value_index).into();
-                (value, value_index)
-            })
-            .collect()
+        let first = if self.nullable { NULL_SLOT + 1 } else { 0 };
+        let mut map = HashMap::with_capacity(self.inner.len());
+        for slot in first..self.inner.len() {
+            let value: Value = self.inner.at(slot).into();
+            map.entry(value).or_insert(slot);
+        }
+        map
     }
 }
 
 impl ColumnData for LowCardinalityColumnData {
     fn sql_type(&self) -> SqlType {
-        SqlType::LowCardinality(self.inner.sql_type().into())
+        let dictionary_type = self.inner.sql_type();
+        if self.nullable {
+            SqlType::LowCardinality(SqlType::Nullable(dictionary_type.into()).into())
+        } else {
+            SqlType::LowCardinality(dictionary_type.into())
+        }
     }
 
     fn save(&self, encoder: &mut Encoder, start: usize, end: usize) {
@@ -298,7 +331,6 @@ impl ColumnData for LowCardinalityColumnData {
             return;
         }
 
-        encoder.write(LOW_CARDINALITY_VERSION);
         encoder.write(self.index.get_flags());
 
         // The dictionary, each string after its length at every revision.
@@ -316,6 +348,19 @@ impl ColumnData for LowCardinalityColumnData {
     }
 
     fn push(&mut self, value: Value) {
+        let value = if self.nullable {
+            match value {
+                Value::Nullable(Either::Left(_)) => {
+                    self.index.push(NULL_SLOT);
+                    return;
+                }
+                Value::Nullable(Either::Right(value)) => *value,
+                value => value,
+            }
+        } else {
+            value
+        };
+
         let value_map = loop {
             match self.value_map {
                 None => self.value_map = Some(self.get_value_map()),
@@ -338,7 +383,13 @@ impl ColumnData for LowCardinalityColumnData {
 
     fn at(&self, index: usize) -> ValueRef {
         let ix = self.index.get_by_index(index);
-        self.inner.at(ix)
+        if !self.nullable {
+            self.inner.at(ix)
+        } else if ix == NULL_SLOT {
+            ValueRef::Nullable(Either::Left(self.inner.sql_type().into()))
+        } else {
+            ValueRef::Nullable(Either::Right(Box::new(self.inner.at(ix))))
+        }
     }
 
     fn clone_instance(&self) -> BoxColumnData {
@@ -346,6 +397,7 @@ impl ColumnData for LowCardinalityColumnData {
             inner: self.inner.clone(),
             index: self.index.clone(),
             value_map: None,
+            nullable: self.nullable,
         })
     }
 
@@ -357,6 +409,11 @@ impl ColumnData for LowCardinalityColumnData {
         if level != 1 {
             return self.inner.get_internals(data_ptr, level, props);
         }
+        // The fast iterators read dictionary values directly and would hand
+        // out the NULL slot's placeholder as a value.
+        if self.nullable {
+            return Err(Error::FromSql(FromSqlError::UnsupportedOperation));
+        }
         let Some(accessor) = self.inner.get_low_cardinality_accessor() else {
             return Err(Error::FromSql(FromSqlError::UnsupportedOperation));
         };
@@ -366,5 +423,49 @@ impl ColumnData for LowCardinalityColumnData {
             data_ref.accessor = mem::transmute(accessor);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::{io::Cursor, sync::Arc};
+
+    use super::*;
+
+    #[test]
+    fn test_rows_appended_to_an_empty_loaded_nullable_column() {
+        let mut cursor = Cursor::new(&[][..]);
+        let mut column =
+            LowCardinalityColumnData::load(&mut cursor, "Nullable(String)", 0, Tz::UTC).unwrap();
+        column.push(Value::Nullable(Either::Right(Box::new(Value::String(
+            Arc::new(b"a".to_vec()),
+        )))));
+        column.push(Value::Nullable(Either::Left(&SqlType::String)));
+
+        match column.at(0) {
+            ValueRef::Nullable(Either::Right(value)) => assert_eq!(value.as_str().unwrap(), "a"),
+            other => panic!("expected \"a\", got {other:?}"),
+        }
+        assert!(matches!(column.at(1), ValueRef::Nullable(Either::Left(_))));
+    }
+
+    #[test]
+    fn test_keys_widen_with_the_dictionary() {
+        let mut column =
+            LowCardinalityColumnData::empty(&SqlType::Nullable(&SqlType::String), Tz::UTC, 0)
+                .unwrap();
+        let values: Vec<String> = (0..300).map(|i| format!("v{i}")).collect();
+        for value in &values {
+            column.push(Value::String(Arc::new(value.clone().into_bytes())));
+        }
+        for (row, value) in values.iter().enumerate() {
+            match column.at(row) {
+                ValueRef::Nullable(Either::Right(read)) => {
+                    assert_eq!(read.as_str().unwrap(), value, "row {row}")
+                }
+                other => panic!("row {row}: {other:?}"),
+            }
+        }
+        assert!(matches!(column.index, LowCardinalityIndex::UInt16(_)));
     }
 }

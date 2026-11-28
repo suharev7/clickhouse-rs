@@ -17,25 +17,6 @@ pub(crate) struct StringPool {
     capacity: usize,
 }
 
-pub(crate) struct StringIter<'a> {
-    pool: &'a StringPool,
-    index: usize,
-}
-
-impl<'a> Iterator for StringIter<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.index < self.pool.len() {
-            let result = self.pool.get(self.index);
-            self.index += 1;
-            return Some(result);
-        }
-
-        None
-    }
-}
-
 impl<T> From<Vec<T>> for StringPool
 where
     T: AsRef<[u8]>,
@@ -126,13 +107,6 @@ impl StringPool {
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
         self.pointers.len()
-    }
-
-    pub(crate) fn strings(&self) -> StringIter {
-        StringIter {
-            pool: self,
-            index: 0,
-        }
     }
 }
 

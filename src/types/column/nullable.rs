@@ -57,8 +57,10 @@ impl ColumnData for NullableColumnData {
 
         if let Value::Nullable(e) = value {
             match e {
-                Either::Left(sql_type) => {
-                    let default_value = Value::default(sql_type.clone());
+                Either::Left(_) => {
+                    // The placeholder of the column it goes to: a NULL of another
+                    // type, such as of another interval unit, would not fit.
+                    let default_value = Value::default(inner_column.sql_type());
                     inner_column.push(default_value);
                     self.nulls.push(true as u8);
                 }

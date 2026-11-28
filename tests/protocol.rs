@@ -55,7 +55,7 @@ async fn test_the_server_reads_the_client_info() {
         .unwrap();
     assert_eq!(block.row_count(), 1, "{block:?}");
     let revision: u32 = block.get(0, "client_revision").unwrap();
-    assert_eq!(revision, 54483);
+    assert_eq!(revision, 54491);
     let name: String = block.get(0, "client_name").unwrap();
     assert_eq!(name, "Rust SQLDriver");
     let interface: u8 = block.get(0, "interface").unwrap();

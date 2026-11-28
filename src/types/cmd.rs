@@ -135,6 +135,18 @@ fn encode_query(query: &Query, context: &Context) -> Result<Vec<u8>> {
         encoder.write(0_u8); // no JWT
     }
 
+    if revision >= protocol::DBMS_MIN_REVISION_WITH_CLIENT_AGENT_IN_CLIENT_INFO {
+        encoder.string(""); // no client agent
+    }
+
+    if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_INTERNAL_QUERY_FLAG {
+        encoder.write(0_u8); // not a query the server runs for itself
+    }
+
+    if revision >= protocol::DBMS_MIN_PROTOCOL_VERSION_WITH_INTERSERVER_CURRENT_ROLES {
+        encoder.write(0_u8); // no current roles
+    }
+
     let options = context.options.get()?;
 
     let settings_format =

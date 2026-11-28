@@ -323,7 +323,10 @@ impl PacketStream {
                 Ok(Packet::Eof(inner)) => h = Some(inner),
                 Ok(Packet::Block(block)) => b = Some(block),
                 Ok(Packet::Exception(e)) => return Err(Error::Server(e)),
-                Ok(Packet::TableColumns(_)) => (),
+                // From 54484 an insert's data is answered with progress too.
+                Ok(Packet::TableColumns(_))
+                | Ok(Packet::Progress(_))
+                | Ok(Packet::ProfileInfo(_)) => (),
                 Err(e) => return Err(Error::Io(e)),
                 _ => return Err(Error::Driver(DriverError::UnexpectedPacket)),
             }

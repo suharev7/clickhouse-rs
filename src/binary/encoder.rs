@@ -12,6 +12,9 @@ pub struct Encoder {
     /// then all their bytes (revision 54492), instead of each string after
     /// its length.
     string_size_stream: bool,
+    /// Whether Dynamic columns are written with the first version of their
+    /// structure, for servers before revision 54473.
+    dynamic_v1: bool,
 }
 
 impl Encoder {
@@ -30,6 +33,16 @@ impl Encoder {
 
     pub(crate) fn buffer_mut(&mut self) -> &mut Vec<u8> {
         &mut self.buffer
+    }
+
+    pub(crate) fn dynamic_v1(&self) -> bool {
+        self.dynamic_v1
+    }
+
+    /// Sets the version of the structure of Dynamic columns and returns what
+    /// it was.
+    pub(crate) fn set_dynamic_v1(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.dynamic_v1, on)
     }
 
     pub fn uvarint(&mut self, v: u64) {

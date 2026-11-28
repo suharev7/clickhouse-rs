@@ -23,6 +23,10 @@ impl ChunkColumnData {
 }
 
 impl ColumnData for ChunkColumnData {
+    fn save_prefix(&self, encoder: &mut Encoder) {
+        self.data.save_prefix(encoder);
+    }
+
     fn sql_type(&self) -> SqlType {
         self.data.sql_type()
     }

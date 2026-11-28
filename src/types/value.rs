@@ -187,8 +187,10 @@ impl Value {
             SqlType::Enum8(values) => Value::Enum8(values, Enum8(0)),
             SqlType::Enum16(values) => Value::Enum16(values, Enum16(0)),
             SqlType::Map(k, v) => Value::Map(k, v, Arc::new(HashMap::default())),
-            // NULL, as the server fills a Variant.
-            sql_type @ SqlType::Variant(_) => Value::Nullable(Either::Left(sql_type.into())),
+            // NULL, as the server fills a Variant or a Dynamic.
+            sql_type @ (SqlType::Variant(_) | SqlType::Dynamic(_)) => {
+                Value::Nullable(Either::Left(sql_type.into()))
+            }
         }
     }
 }

@@ -43,6 +43,10 @@ impl ArrayColumnData {
 }
 
 impl ColumnData for ArrayColumnData {
+    fn save_prefix(&self, encoder: &mut Encoder) {
+        self.inner.save_prefix(encoder);
+    }
+
     fn array_parts(&self) -> Option<(&List<u64>, &ArcColumnData)> {
         Some((&self.offsets, &self.inner))
     }

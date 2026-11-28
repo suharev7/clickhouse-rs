@@ -33,6 +33,10 @@ impl SimpleAggregateFunctionColumnData {
 }
 
 impl ColumnData for SimpleAggregateFunctionColumnData {
+    fn save_prefix(&self, encoder: &mut Encoder) {
+        self.inner.save_prefix(encoder);
+    }
+
     fn simple_aggregate_inner(&self) -> Option<&ArcColumnData> {
         Some(&self.inner)
     }

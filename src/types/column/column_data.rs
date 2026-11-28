@@ -26,6 +26,13 @@ pub trait ColumnData {
 
     fn clone_instance(&self) -> BoxColumnData;
 
+    /// Writes the state prefixes of the column, before its data. Most columns
+    /// have them by their type; a Dynamic one names its types there, and the
+    /// columns that hold others ask them.
+    fn save_prefix(&self, encoder: &mut Encoder) {
+        super::state_prefix::write_state_prefix(encoder, &self.sql_type());
+    }
+
     unsafe fn get_internal(
         &self,
         _pointers: &[*mut *const u8],
@@ -66,6 +73,11 @@ pub trait ColumnData {
 
     /// The values of a SimpleAggregateFunction column.
     fn simple_aggregate_inner(&self) -> Option<&ArcColumnData> {
+        None
+    }
+
+    /// A Dynamic column as one of another limit of types.
+    fn with_dynamic_limit(&self, _limit: Option<usize>) -> Option<ArcColumnData> {
         None
     }
 

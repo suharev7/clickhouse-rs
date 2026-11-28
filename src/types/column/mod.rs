@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     marker,
     net::{Ipv4Addr, Ipv6Addr},
     ops,
@@ -39,6 +40,7 @@ mod concat;
 mod date;
 pub(crate) mod datetime64;
 mod decimal;
+pub(crate) mod dynamic;
 mod enums;
 mod factory;
 pub(crate) mod fixed_string;
@@ -209,15 +211,20 @@ impl<K: ColumnType> Column<K> {
             reader,
             revision >= protocol::DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION,
         );
-        if size > 0 {
-            state_prefix::read_state_prefix(&mut reader, &type_name)?;
-        }
+        // A Dynamic names its types in the prefix; the data is read by the
+        // type name that holds them.
+        let resolved = if size > 0 {
+            state_prefix::read_state_prefix(&mut reader, &type_name)?
+        } else {
+            Cow::Borrowed(type_name.as_str())
+        };
+        let type_name = &*resolved;
         // No rows are no bytes of data, sparse or not.
         let data = match &kinds {
-            Some(kinds) if size > 0 => sparse::load(&mut reader, &type_name, size, tz, kinds)?,
+            Some(kinds) if size > 0 => sparse::load(&mut reader, type_name, size, tz, kinds)?,
             _ => <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(
                 &mut reader,
-                &type_name,
+                type_name,
                 size,
                 tz,
             )?,
@@ -254,7 +261,11 @@ impl<K: ColumnType> Column<K> {
         }
         let len = self.data.len();
         if len > 0 {
-            state_prefix::write_state_prefix(encoder, &sql_type);
+            let v1 = encoder.set_dynamic_v1(
+                revision < protocol::DBMS_MIN_REVISION_WITH_V2_DYNAMIC_AND_JSON_SERIALIZATION,
+            );
+            self.data.save_prefix(encoder);
+            encoder.set_dynamic_v1(v1);
         }
         let size_stream = encoder.set_string_size_stream(
             revision >= protocol::DBMS_MIN_REVISION_WITH_STRING_WITH_SIZE_STREAM_SERIALIZATION,
@@ -324,6 +335,22 @@ impl<K: ColumnType> Column<K> {
                 Ok(Column {
                     name,
                     data: Arc::from(data),
+                    _marker: marker::PhantomData,
+                })
+            }
+            // A column of one type (or a Nullable of one), a Variant, or a
+            // Dynamic of another limit into a Dynamic: the types of its rows
+            // are the Dynamic's.
+            (SqlType::Dynamic(limit), src_type)
+                if dynamic::takes(&src_type)
+                    || matches!(src_type, SqlType::Variant(_) | SqlType::Dynamic(_)) =>
+            {
+                let name = self.name().to_owned();
+                let tz = self.data.get_timezone().unwrap_or(Tz::Zulu);
+                let data = dynamic::cast_to_dynamic(&self.data, limit, tz)?;
+                Ok(Column {
+                    name,
+                    data,
                     _marker: marker::PhantomData,
                 })
             }

@@ -13,6 +13,7 @@ use crate::{
     types::{
         column::{
             column_data::{ArcColumnData, ColumnData},
+            dynamic::{parse_resolved_dynamic, SHARED_VARIANT},
             factory::{parse_array_type, parse_map_type, parse_simple_agg_fun},
             list::List,
             variant::{parse_variant_type, NULL_DISCRIMINATOR},
@@ -116,9 +117,13 @@ fn write_picks(
         return write_picks(&**map_values, &entries, value_type, tz, encoder);
     }
     // The discriminators of the picks, then the picked rows of each
-    // alternative; the default is NULL.
+    // alternative; the default is NULL. A Dynamic is the Variant of its types.
+    let (variant_type, dynamic) = match parse_resolved_dynamic(type_name) {
+        Some((_, variant)) => (variant, true),
+        None => (type_name, false),
+    };
     if let (Some((discriminators, offsets, variants)), Some(types)) =
-        (values.variant_parts(), parse_variant_type(type_name))
+        (values.variant_parts(), parse_variant_type(variant_type))
     {
         if variants.len() == types.len() {
             let mut picked = vec![Vec::new(); variants.len()];
@@ -133,6 +138,11 @@ fn write_picks(
             }
             // No rows of an alternative are no bytes of it.
             for ((variant, variant_type), rows) in variants.iter().zip(types).zip(&picked) {
+                let variant_type = if dynamic && variant_type == SHARED_VARIANT {
+                    "String"
+                } else {
+                    variant_type
+                };
                 if !rows.is_empty() {
                     write_picks(&**variant, rows, variant_type, tz, encoder)?;
                 }
@@ -198,6 +208,7 @@ fn is_flat(sql_type: &SqlType) -> bool {
             | SqlType::LowCardinality(_)
             | SqlType::SimpleAggregateFunction(..)
             | SqlType::Variant(_)
+            | SqlType::Dynamic(_)
     )
 }
 

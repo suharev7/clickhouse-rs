@@ -23,6 +23,7 @@ use crate::{
             chrono_datetime,
             column_data::{ArcColumnData, BoxColumnData, ColumnData},
             date::DateColumnData,
+            dynamic::unresolved,
             ArcColumnWrapper,
         },
         DateTimeType, SqlType, Value, ValueRef,
@@ -138,9 +139,28 @@ impl VariantColumnData {
         size: usize,
         tz: Tz,
     ) -> Result<Self> {
+        Self::load_as(reader, types, size, tz, |name| name, |_, _| Ok(()))
+    }
+
+    /// Loads a Variant of the alternatives `names`, each loaded as the type
+    /// `load_type` gives for its name (that of a Dynamic's `SharedVariant` is
+    /// a String) once `check` takes its number of rows.
+    pub(crate) fn load_as<'a, R, F, C>(
+        reader: &mut R,
+        names: Vec<&'a str>,
+        size: usize,
+        tz: Tz,
+        load_type: F,
+        check: C,
+    ) -> Result<Self>
+    where
+        R: ReadEx,
+        F: Fn(&'a str) -> &'a str,
+        C: Fn(&str, usize) -> Result<()>,
+    {
         let mut discriminators = vec![0_u8; size];
         reader.read_bytes(&mut discriminators)?;
-        let mut counts = vec![0_usize; types.len()];
+        let mut counts = vec![0_usize; names.len()];
         let mut offsets = Vec::with_capacity(size);
         for &discriminator in &discriminators {
             if discriminator == NULL_DISCRIMINATOR {
@@ -151,7 +171,7 @@ impl VariantColumnData {
                 return Err(Error::Driver(DriverError::Deserialize(
                     format!(
                         "a Variant of {} types has discriminator {discriminator}",
-                        types.len()
+                        names.len()
                     )
                     .into(),
                 )));
@@ -159,12 +179,18 @@ impl VariantColumnData {
             offsets.push(*count);
             *count += 1;
         }
-        let mut variants = Vec::with_capacity(types.len());
-        let mut alternatives = Vec::with_capacity(types.len());
-        for (type_name, rows) in types.into_iter().zip(counts) {
-            let variant =
-                <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(reader, type_name, rows, tz)?;
-            alternatives.push((type_name.to_owned(), variant.sql_type().into()));
+        let mut variants = Vec::with_capacity(names.len());
+        let mut alternatives = Vec::with_capacity(names.len());
+        for (name, rows) in names.into_iter().zip(counts) {
+            check(name, rows)?;
+            let variant = <dyn ColumnData>::load_data::<ArcColumnWrapper, _>(
+                reader,
+                load_type(name),
+                rows,
+                tz,
+            )?;
+            // As the server names it, its Dynamics unresolved.
+            alternatives.push((unresolved(name).into_owned(), variant.sql_type().into()));
             variants.push(variant);
         }
         Ok(VariantColumnData {
@@ -184,16 +210,7 @@ impl VariantColumnData {
         let alternatives = &canonical(alternatives);
         let variants = alternatives
             .iter()
-            .map(|(_, sql_type)| match sql_type {
-                // The DateTime the server sends, which writes itself, not a
-                // column of chrono times.
-                SqlType::DateTime(DateTimeType::DateTime32) => {
-                    Ok(Arc::new(DateColumnData::<u32>::with_capacity(0, tz)) as ArcColumnData)
-                }
-                sql_type => {
-                    <dyn ColumnData>::from_type::<ArcColumnWrapper>((*sql_type).clone(), tz, 0)
-                }
-            })
+            .map(|(_, sql_type)| writable_column(sql_type, tz))
             .collect::<Result<_>>()?;
         Ok(VariantColumnData {
             variants,
@@ -203,24 +220,152 @@ impl VariantColumnData {
         })
     }
 
-    fn alternatives(&self) -> &'static Alternatives {
+    /// `column`, of one of `alternatives` (or a Nullable of one), as a
+    /// Variant of them.
+    pub(crate) fn from_column(
+        column: &ArcColumnData,
+        alternatives: &Alternatives,
+        tz: Tz,
+    ) -> Result<Self> {
+        let alternatives = &canonical(alternatives);
+        let source = column.sql_type();
+        let Some(index) = cast_alternative(alternatives, &source) else {
+            return Err(Error::Other(
+                format!("no alternative of a Variant takes {source}").into(),
+            ));
+        };
+        let target = alternatives[index].1;
+        let mut data = VariantColumnData::empty(alternatives, tz, column.len())?;
+        let whole = if *target == source {
+            Some(column.clone())
+        } else {
+            column.cast_to(column, target)
+        };
+        // A string longer than a FixedString would be cut short by its cast too.
+        if whole.is_some() && has_fixed_string(target) {
+            for row in 0..column.len() {
+                let value = match Value::from(column.at(row)) {
+                    Value::Nullable(Either::Right(value)) => *value,
+                    value => value,
+                };
+                if !fits(target, &value) {
+                    return Err(Error::Other(
+                        format!("a value of row {row} does not fit in {target}").into(),
+                    ));
+                }
+            }
+        }
+        // Chrono times before 1970 or after 2106 would wrap around in a DateTime.
+        if whole.is_some()
+            && matches!(target, SqlType::DateTime(DateTimeType::DateTime32))
+            && matches!(source, SqlType::DateTime(DateTimeType::Chrono))
+        {
+            let times = chrono_datetime::get_date_slice(&**column)?;
+            if let Some(row) = times
+                .iter()
+                .position(|time| u32::try_from(time.timestamp()).is_err())
+            {
+                return Err(Error::Other(
+                    format!("the time of row {row} is outside the range of {target}").into(),
+                ));
+            }
+        }
+        if let Some(alternative) = whole {
+            data.variants[index] = alternative;
+            data.discriminators.resize(column.len(), index as u8);
+            data.offsets.extend(0..column.len());
+            return Ok(data);
+        }
+        if matches!(source, SqlType::DateTime(_)) {
+            return Err(Error::Other(
+                format!("{source} does not cast to {target}").into(),
+            ));
+        }
+        for row in 0..column.len() {
+            let value = match Value::from(column.at(row)) {
+                Value::Nullable(Either::Left(_)) => {
+                    data.push_null();
+                    continue;
+                }
+                Value::Nullable(Either::Right(value)) => *value,
+                value => value,
+            };
+            if !fits(target, &value) {
+                return Err(Error::Other(
+                    format!("a value of row {row} does not fit in {target}").into(),
+                ));
+            }
+            data.push_to(index, value);
+        }
+        Ok(data)
+    }
+
+    pub(crate) fn alternatives(&self) -> &'static Alternatives {
         match self.sql_type {
             SqlType::Variant(alternatives) => alternatives,
             _ => unreachable!("a Variant column has a Variant type"),
         }
     }
 
+    /// The alternative of `sql_type`, other than the one named `other_than`.
+    pub(crate) fn alternative_of_type(
+        &self,
+        sql_type: &SqlType,
+        other_than: &str,
+    ) -> Option<usize> {
+        self.alternatives()
+            .iter()
+            .position(|(name, alternative)| *alternative == sql_type && name != other_than)
+    }
+
+    /// Adds an alternative of no rows, and gives its index.
+    pub(crate) fn add_alternative(
+        &mut self,
+        name: String,
+        sql_type: &'static SqlType,
+        tz: Tz,
+    ) -> Result<usize> {
+        let mut alternatives = self.alternatives().to_vec();
+        if alternatives.len() >= MAX_ALTERNATIVES {
+            return Err(too_many(alternatives.len() + 1));
+        }
+        self.variants.push(writable_column(sql_type, tz)?);
+        alternatives.push((name, sql_type));
+        self.sql_type = SqlType::Variant(alternatives).into();
+        Ok(self.variants.len() - 1)
+    }
+
+    pub(crate) fn clone_data(&self) -> Self {
+        VariantColumnData {
+            variants: self.variants.clone(),
+            discriminators: self.discriminators.clone(),
+            offsets: self.offsets.clone(),
+            sql_type: self.sql_type,
+        }
+    }
+
     /// Appends a non-NULL `value` to alternative `index`.
-    fn push_to(&mut self, index: usize, value: Value) {
+    pub(crate) fn push_to(&mut self, index: usize, value: Value) {
         let variant = make_mut(&mut self.variants[index]);
         self.offsets.push(variant.len());
         variant.push(value);
         self.discriminators.push(index as u8);
     }
 
-    fn push_null(&mut self) {
+    pub(crate) fn push_null(&mut self) {
         self.discriminators.push(NULL_DISCRIMINATOR);
         self.offsets.push(0);
+    }
+}
+
+/// An empty column of `sql_type` that writes itself: a DateTime is the one
+/// the server sends, not a column of chrono times.
+fn writable_column(sql_type: &SqlType, tz: Tz) -> Result<ArcColumnData> {
+    match sql_type {
+        SqlType::DateTime(DateTimeType::DateTime32) => {
+            Ok(Arc::new(DateColumnData::<u32>::with_capacity(0, tz)))
+        }
+        sql_type => <dyn ColumnData>::from_type::<ArcColumnWrapper>(sql_type.clone(), tz, 0),
     }
 }
 
@@ -397,6 +542,16 @@ impl ColumnData for VariantColumnData {
     fn variant_parts(&self) -> Option<(&[u8], &[usize], &[ArcColumnData])> {
         Some((&self.discriminators, &self.offsets, &self.variants))
     }
+
+    /// The discriminators' mode, then the prefixes of the alternatives in the
+    /// order of their names, from their data (a Dynamic inside names its
+    /// types there).
+    fn save_prefix(&self, encoder: &mut Encoder) {
+        encoder.write(BASIC_DISCRIMINATORS);
+        for index in name_order(self.alternatives()) {
+            self.variants[index].save_prefix(encoder);
+        }
+    }
 }
 
 /// The alternative a column of `source` goes into on insert: one of the
@@ -540,77 +695,11 @@ pub(crate) fn cast_to_variant(
     alternatives: &Alternatives,
     tz: Tz,
 ) -> Result<ArcColumnData> {
-    let alternatives = &canonical(alternatives);
-    let source = column.sql_type();
-    let Some(index) = cast_alternative(alternatives, &source) else {
-        return Err(Error::Other(
-            format!("no alternative of a Variant takes {source}").into(),
-        ));
-    };
-    let target = alternatives[index].1;
-    let mut data = VariantColumnData::empty(alternatives, tz, column.len())?;
-    let whole = if *target == source {
-        Some(column.clone())
-    } else {
-        column.cast_to(column, target)
-    };
-    // A string longer than a FixedString would be cut short by its cast too.
-    if whole.is_some() && has_fixed_string(target) {
-        for row in 0..column.len() {
-            let value = match Value::from(column.at(row)) {
-                Value::Nullable(Either::Right(value)) => *value,
-                value => value,
-            };
-            if !fits(target, &value) {
-                return Err(Error::Other(
-                    format!("a value of row {row} does not fit in {target}").into(),
-                ));
-            }
-        }
-    }
-    // Chrono times before 1970 or after 2106 would wrap around in a DateTime.
-    if whole.is_some()
-        && matches!(target, SqlType::DateTime(DateTimeType::DateTime32))
-        && matches!(source, SqlType::DateTime(DateTimeType::Chrono))
-    {
-        let times = chrono_datetime::get_date_slice(&**column)?;
-        if let Some(row) = times
-            .iter()
-            .position(|time| u32::try_from(time.timestamp()).is_err())
-        {
-            return Err(Error::Other(
-                format!("the time of row {row} is outside the range of {target}").into(),
-            ));
-        }
-    }
-    if let Some(alternative) = whole {
-        data.variants[index] = alternative;
-        data.discriminators.resize(column.len(), index as u8);
-        data.offsets.extend(0..column.len());
-        return Ok(Arc::new(data));
-    }
-    if matches!(source, SqlType::DateTime(_)) {
-        return Err(Error::Other(
-            format!("{source} does not cast to {target}").into(),
-        ));
-    }
-    for row in 0..column.len() {
-        let value = match Value::from(column.at(row)) {
-            Value::Nullable(Either::Left(_)) => {
-                data.push_null();
-                continue;
-            }
-            Value::Nullable(Either::Right(value)) => *value,
-            value => value,
-        };
-        if !fits(target, &value) {
-            return Err(Error::Other(
-                format!("a value of row {row} does not fit in {target}").into(),
-            ));
-        }
-        data.push_to(index, value);
-    }
-    Ok(Arc::new(data))
+    Ok(Arc::new(VariantColumnData::from_column(
+        column,
+        alternatives,
+        tz,
+    )?))
 }
 
 #[cfg(test)]
@@ -1015,6 +1104,16 @@ pub(crate) fn cast_variant(
     alternatives: &Alternatives,
     tz: Tz,
 ) -> Result<ArcColumnData> {
+    Ok(Arc::new(widened(column, alternatives, tz)?))
+}
+
+/// A Variant `column` as a Variant of `alternatives`, which has all of its
+/// alternatives.
+pub(crate) fn widened(
+    column: &ArcColumnData,
+    alternatives: &Alternatives,
+    tz: Tz,
+) -> Result<VariantColumnData> {
     let alternatives = canonical(alternatives);
     let source = column.sql_type();
     let (SqlType::Variant(sources), Some((discriminators, offsets, children))) =
@@ -1053,7 +1152,7 @@ pub(crate) fn cast_variant(
             }),
     );
     data.offsets.extend_from_slice(offsets);
-    Ok(Arc::new(data))
+    Ok(data)
 }
 
 #[cfg(test)]

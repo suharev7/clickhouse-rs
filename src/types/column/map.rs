@@ -49,6 +49,11 @@ impl MapColumnData {
 }
 
 impl ColumnData for MapColumnData {
+    fn save_prefix(&self, encoder: &mut Encoder) {
+        self.keys.save_prefix(encoder);
+        self.values.save_prefix(encoder);
+    }
+
     fn map_parts(&self) -> Option<(&List<u64>, &ArcColumnData, &ArcColumnData)> {
         Some((&self.offsets, &self.keys, &self.values))
     }

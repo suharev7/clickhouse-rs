@@ -10,7 +10,7 @@ use combine::{
 
 use crate::{
     binary::ReadEx,
-    errors::Result,
+    errors::{DriverError, Error, Result},
     types::{
         column::{
             array::ArrayColumnData,
@@ -19,6 +19,7 @@ use crate::{
             date::DateColumnData,
             datetime64::DateTime64ColumnData,
             decimal::DecimalColumnData,
+            dynamic::{parse_dynamic_type, parse_resolved_dynamic, DynamicColumnData},
             enums::{Enum16ColumnData, Enum8ColumnData},
             fixed_string::FixedStringColumnData,
             ip::{IpColumnData, Ipv4, Ipv6, Uuid},
@@ -82,7 +83,17 @@ impl dyn ColumnData {
             "IPv6" => W::wrap(IpColumnData::<Ipv6>::load(reader, size)?),
             "UUID" => W::wrap(IpColumnData::<Uuid>::load(reader, size)?),
             _ => {
-                if let Some(types) = parse_variant_type(type_name) {
+                if let Some((limit, variant)) = parse_resolved_dynamic(type_name) {
+                    W::wrap(DynamicColumnData::load(reader, limit, variant, size, tz)?)
+                } else if let Some(limit) = parse_dynamic_type(type_name) {
+                    // No rows: no prefix named its types.
+                    if size > 0 {
+                        return Err(Error::Driver(DriverError::Deserialize(
+                            format!("rows of {type_name} without their types").into(),
+                        )));
+                    }
+                    W::wrap(DynamicColumnData::empty(limit, tz, 0)?)
+                } else if let Some(types) = parse_variant_type(type_name) {
                     W::wrap(VariantColumnData::load(reader, types, size, tz)?)
                 } else if let Some(inner_type) = parse_nullable_type(type_name) {
                     W::wrap(NullableColumnData::load(reader, inner_type, size, tz)?)
@@ -228,6 +239,9 @@ impl dyn ColumnData {
             }),
             SqlType::Variant(types) => {
                 W::wrap(VariantColumnData::empty(&types, timezone, capacity)?)
+            }
+            SqlType::Dynamic(limit) => {
+                W::wrap(DynamicColumnData::empty(limit, timezone, capacity)?)
             }
             SqlType::LowCardinality(inner) => {
                 W::wrap(

@@ -31,10 +31,32 @@ impl fmt::Debug for OptionsSource {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let guard = self.state.lock().unwrap();
         match *guard {
-            State::Url(ref url) => write!(f, "Url({url})"),
+            // Shown as the options it parses into, which hide the
+            // passwords; the string itself is never shown, since one that
+            // does not parse may still hold a password.
+            State::Url(ref url) => match from_url(url) {
+                Ok(options) => write!(f, "{options:?}"),
+                Err(_) => write!(f, "Url(<invalid>)"),
+            },
             State::Raw(ref options) => write!(f, "{options:?}"),
         }
     }
+}
+
+/// `url` as logs and `Debug` output show it: its password, if it has one,
+/// is replaced by `***`, and its query and fragment are dropped. The client
+/// connects only to the host and port of an address, but one given to
+/// `Options::new` keeps its query, which can hold more passwords (as in
+/// `alt_hosts=user:password@host`).
+pub(crate) fn redacted(url: &Url) -> Url {
+    let mut url = url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    if url.password().is_some() {
+        // A URL with a password has a host, so it takes another password.
+        let _ = url.set_password(Some("***"));
+    }
+    url
 }
 
 impl OptionsSource {
@@ -301,7 +323,7 @@ pub struct Options {
 impl fmt::Debug for Options {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("Options")
-            .field("addr", &self.addr)
+            .field("addr", &redacted(&self.addr))
             .field("database", &self.database)
             .field("compression", &self.compression)
             .field("pool_min", &self.pool_min)
@@ -314,7 +336,10 @@ impl fmt::Debug for Options {
             .field("ping_timeout", &self.ping_timeout)
             .field("connection_timeout", &self.connection_timeout)
             .field("settings", &self.settings)
-            .field("alt_hosts", &self.alt_hosts)
+            .field(
+                "alt_hosts",
+                &self.alt_hosts.iter().map(redacted).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -590,7 +615,26 @@ where
             "secure" => options.secure = parse_param(key, value, bool::from_str)?,
             #[cfg(feature = "_tls")]
             "skip_verify" => options.skip_verify = parse_param(key, value, bool::from_str)?,
-            "alt_hosts" => options.alt_hosts = parse_param(key, value, parse_hosts)?,
+            "alt_hosts" => {
+                options.alt_hosts =
+                    parse_param(key, value, parse_hosts).map_err(|err| match err {
+                        // The error shows the value. A value with an `@` once
+                        // decoded, as `parse_hosts` saw it, may hold a
+                        // password, and the hosts of a value that does not
+                        // parse have no known bounds, so it is hidden whole.
+                        UrlError::InvalidParamValue { param, value }
+                            if percent_decode(value.as_bytes())
+                                .decode_utf8_lossy()
+                                .contains('@') =>
+                        {
+                            UrlError::InvalidParamValue {
+                                param,
+                                value: "***".into(),
+                            }
+                        }
+                        err => err,
+                    })?
+            }
             _ => {
                 let value = SettingType::String(value.to_string());
                 options.settings.insert(
@@ -715,6 +759,68 @@ mod test {
         ];
         let actual = parse_hosts(source).unwrap();
         assert_eq!(actual, expected)
+    }
+
+    #[test]
+    fn test_redacted() {
+        let url = Url::parse("tcp://user:secret@host1:9001").unwrap();
+        assert_eq!(redacted(&url).as_str(), "tcp://user:***@host1:9001");
+
+        let url = Url::parse("tcp://user@host1:9001").unwrap();
+        assert_eq!(redacted(&url), url);
+
+        let url =
+            Url::parse("tcp://user:secret@host1:9001/?alt_hosts=user:secret@host2#secret").unwrap();
+        assert_eq!(redacted(&url).as_str(), "tcp://user:***@host1:9001/");
+    }
+
+    #[test]
+    fn test_debug_hides_passwords() {
+        let url = "tcp://user:secret@host1:9001/db?alt_hosts=user:secret@host2:9000";
+        let options = format!("{:?}", from_url(url).unwrap());
+        let source = format!("{:?}", Options::from_str(url).unwrap().into_options_src());
+        let given = format!("{:?}", Options::new(Url::parse(url).unwrap()));
+        let unparsed = format!(
+            "{:?}",
+            OptionsSource {
+                state: Arc::new(Mutex::new(State::Url(url.into()))),
+            }
+        );
+        for shown in [&options, &source, &given, &unparsed] {
+            assert!(!shown.contains("secret"), "{shown}");
+            assert!(shown.contains("\"***\""), "{shown}");
+            assert!(shown.contains("host1"), "{shown}");
+        }
+        assert_eq!(unparsed, options);
+
+        let invalid = OptionsSource {
+            state: Arc::new(Mutex::new(State::Url("http://user:secret@host1".into()))),
+        };
+        assert_eq!(format!("{invalid:?}"), "Url(<invalid>)");
+    }
+
+    #[test]
+    fn test_invalid_alt_hosts_hide_passwords() {
+        for url in [
+            "tcp://host1:9000?alt_hosts=host2:9000,user:p%2540ss@host3:99999",
+            "tcp://host1:9000?alt_hosts=user:secret%252Ctail@host3:99999",
+            "tcp://host1:9000?alt_hosts=user:secret%2540host3:99999",
+        ] {
+            let shown = from_url(url).unwrap_err().to_string();
+            assert_eq!(
+                shown, "URL error: `Invalid value `***' for connection URL parameter `alt_hosts'`",
+                "{url}"
+            );
+        }
+
+        // A value without a user part is shown as it is.
+        let shown = from_url("tcp://host1:9000?alt_hosts=host3:99999")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            shown,
+            "URL error: `Invalid value `host3:99999' for connection URL parameter `alt_hosts'`"
+        );
     }
 
     #[test]

@@ -128,7 +128,7 @@ use crate::{
     types::{
         block::{ChunkIterator, INSERT_BLOCK_SIZE},
         query_result::stream_blocks::BlockStream,
-        Cmd, Context, IntoOptions, OptionsSource, Packet, Query, QueryResult, SqlType,
+        redacted, Cmd, Context, IntoOptions, OptionsSource, Packet, Query, QueryResult, SqlType,
     },
 };
 pub use crate::{
@@ -278,7 +278,7 @@ impl Client {
                     Some(p) => p.get_addr(),
                 };
 
-                info!("try to connect to {}", addr);
+                info!("try to connect to {}", redacted(addr));
                 if addr.port() == Some(8123) {
                     warn!("You should use port 9000 instead of 8123 because clickhouse-rs work through the binary interface.");
                 }

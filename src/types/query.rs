@@ -12,6 +12,10 @@ impl Query {
         }
     }
 
+    /// Runs the query under `id` on the server: it is the `query_id` of
+    /// `system.processes` and `system.query_log`, and `KILL QUERY WHERE
+    /// query_id = '...'` finds the query by it. Without an id the server makes
+    /// one up. The server refuses a query whose id another running query has.
     pub fn id(self, id: impl AsRef<str>) -> Self {
         Self {
             id: id.as_ref().to_string(),

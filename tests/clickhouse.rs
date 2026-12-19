@@ -11,7 +11,7 @@ use chrono_tz::Tz;
 use clickhouse_rs::{
     errors::Error,
     row,
-    types::{Complex, Decimal, Enum16, Enum8, FromSql, SqlType, Value},
+    types::{Complex, Decimal, Enum16, Enum8, FromSql, Query, SqlType, Value},
     Block, Options, Pool,
 };
 use futures_util::{
@@ -27,6 +27,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use Tz::{Asia__Istanbul as IST, UTC};
@@ -2572,5 +2573,53 @@ async fn test_insert_big_block() -> Result<(), Error> {
         .await?;
 
     assert_eq!(format!("{:?}", expected.as_ref()), format!("{:?}", &actual));
+    Ok(())
+}
+
+#[cfg(feature = "tokio_io")]
+#[tokio::test]
+async fn test_kill_a_query_by_its_id() -> Result<(), Error> {
+    // The id given to a query is its query_id on the server, so the query
+    // shows under it in system.processes and KILL QUERY finds it by it.
+    let pool = Pool::new(database_url());
+    let mut client = pool.get_handle().await?;
+    let mut killer = pool.get_handle().await?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = format!("kill_by_id_{nanos}");
+    let query =
+        Query::new("SELECT sleepEachRow(3) FROM numbers(20) SETTINGS max_block_size = 1").id(&id);
+    let started = Instant::now();
+    let running = tokio::spawn(async move { client.query(query).fetch_all().await });
+
+    let processes =
+        format!("SELECT query_id, initial_query_id FROM system.processes WHERE query_id = '{id}'");
+    let mut block = killer.query(&processes).fetch_all().await?;
+    for _ in 0..50 {
+        if block.row_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        block = killer.query(&processes).fetch_all().await?;
+    }
+    assert_eq!(block.row_count(), 1, "the query runs under its id");
+    let initial: String = block.get(0, "initial_query_id")?;
+    assert_eq!(initial, id);
+
+    let killed = killer
+        .query(format!("KILL QUERY WHERE query_id = '{id}' SYNC"))
+        .fetch_all()
+        .await?;
+    assert_eq!(killed.row_count(), 1);
+    match running.await.unwrap() {
+        Err(Error::Server(err)) => assert_eq!(err.code, 394, "{err}"), // QUERY_WAS_CANCELLED
+        other => panic!(
+            "the query was not cancelled: {:?}",
+            other.map(|b| b.row_count())
+        ),
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
     Ok(())
 }
